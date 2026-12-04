@@ -22,7 +22,9 @@ youtui
 
 If your shell cannot find the command, run `~/.local/bin/youtui` or add `~/.local/bin` to `PATH`. The **YouTui-music** desktop entry opens its own terminal. It is installed at `~/.local/share/applications/youtui-music.desktop` by default, or under `$XDG_DATA_HOME/applications`.
 
-Run the same installer to update. The update preserves your library and settings. For a specific version, use the command in its [release notes](https://github.com/nonezy/YouTui-music/releases).
+The player checks GitHub releases at startup. Press `s` and select **Check for updates** to check again. Run the same installer to update the player while keeping your library and settings. For a specific version, use the command in its [release notes](https://github.com/nonezy/YouTui-music/releases).
+
+Select **Update launcher** in Settings to refresh the `youtui` command and desktop entry from `main` for a copy installed through `install.sh`. This works during playback and requires no rebuild or `sudo`.
 
 ## Build from source
 

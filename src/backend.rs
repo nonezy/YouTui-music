@@ -2,6 +2,7 @@ use crate::{
     catalog::{CatalogResponse, HomeShelf},
     model::*,
     session::{PrivateCookies, Session},
+    updates,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ pub enum Event {
     Login(u64, Session, Result<String, String>),
     Missing(usize, PathBuf),
     Dependencies(String),
+    ReleaseChecked(Result<Option<String>, updates::Error>),
+    LauncherUpdated(Result<(), updates::Error>),
     Catalog(CatalogResponse),
     Home(u64, Result<Vec<HomeShelf>, String>),
     Art(String, Option<Artwork>),

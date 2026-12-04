@@ -1,14 +1,22 @@
 #!/bin/sh
+# YOUTUI_LAUNCHER_ONLY=1
 set -eu
 
 fail() {
+    fail_with_status 1 "$@"
+}
+
+fail_with_status() {
+    status=$1
+    shift
     printf '%s\n' "$*" >&2
-    exit 1
+    exit "$status"
 }
 
 cleanup() {
     [ -z "$work_dir" ] || rm -rf -- "$work_dir"
     [ -z "$launcher_stage" ] || rm -rf -- "$launcher_stage"
+    [ -z "$launcher_script_stage" ] || rm -f -- "$launcher_script_stage"
     [ -z "$desktop_stage" ] || rm -f -- "$desktop_stage"
     [ -z "$deno_stage" ] || rm -f -- "$deno_stage"
     if [ "$keep_release" = 0 ] && [ -n "$release_dir" ]; then
@@ -196,19 +204,7 @@ DENO
     ln -s "$managed_deno" "$release_dir/venv/bin/deno"
 }
 
-install_player() {
-    source_ref=refs/heads/main
-    case ${YOUTUI_REF:-main} in
-        main) ;;
-        *[!v.0-9]*) fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.' ;;
-        v[0-9]*)
-            printf '%s\n' "$YOUTUI_REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
-                fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.'
-            source_ref=refs/tags/$YOUTUI_REF
-            ;;
-        *) fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.' ;;
-    esac
-
+prepare_paths() {
     case ${HOME:-} in
         /*) ;;
         *) fail 'Переменная HOME должна указывать на абсолютный путь.' ;;
@@ -226,58 +222,35 @@ install_player() {
     launcher=$bin_dir/youtui
     legacy_launcher=$bin_dir/Youtui-music
     desktop_entry=$apps_dir/youtui-music.desktop
+}
 
+check_entry_points() {
     if { [ -e "$launcher" ] || [ -L "$launcher" ]; } && ! managed_launcher "$launcher"; then
-        fail "Команда $launcher уже занята."
+        fail_with_status "${1:-1}" "Команда $launcher уже занята."
     fi
 
     if [ -e "$desktop_entry" ] || [ -L "$desktop_entry" ]; then
         if [ -L "$desktop_entry" ] || [ ! -f "$desktop_entry" ] ||
             ! grep -Fxq 'X-YouTuiMusic-Installer=true' "$desktop_entry"; then
-            fail "Файл $desktop_entry уже существует."
+            fail_with_status "${1:-1}" "Файл $desktop_entry уже существует."
         fi
     fi
+}
 
+prepare_cleanup() {
     work_dir=
     release_dir=
     launcher_stage=
+    launcher_script_stage=
     desktop_stage=
     deno_stage=
-    keep_release=0
+    keep_release=1
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
+}
 
-    install_system_dependencies
-    for dependency in curl tar gzip mpv ffmpeg timeout mktemp install readlink; do
-        have "$dependency" || fail "Не удалось установить $dependency."
-    done
-    compiler_ready || fail 'Не удалось подготовить компилятор C и системные заголовки.'
-    python=$(find_python) || fail 'Нужен Python 3.10 или новее с модулями venv и ensurepip.'
-
-    mkdir -p "$bin_dir" "$apps_dir" "$releases_dir"
-    work_dir=$(mktemp -d)
-    work_dir=$(CDPATH= cd -P "$work_dir" && pwd -P)
-    prepare_rust
-    release_dir=$(mktemp -d "$releases_dir/install.XXXXXXXX")
-    source_dir=$work_dir/source
-    archive=$work_dir/source.tar.gz
-    mkdir "$source_dir"
-
-    printf '%s\n' 'Загружаем исходники YouTui-music…'
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --output "$archive" \
-        "https://codeload.github.com/nonezy/YouTui-music/tar.gz/$source_ref"
-    tar -xzf "$archive" --strip-components=1 -C "$source_dir"
-
-    printf '%s\n' 'Создаём окружение Python…'
-    "$python" -m venv "$release_dir/venv"
-    prepare_deno
-    "$release_dir/venv/bin/python" -m pip --disable-pip-version-check install -r "$source_dir/requirements.txt"
-
-    printf '%s\n' 'Собираем плеер…'
-    (cd "$source_dir" && cargo build --release --locked --target-dir "$work_dir/target")
-    install -m 755 "$work_dir/target/release/music-ui" "$release_dir/music-ui"
-
-    cat >"$release_dir/launch" <<'LAUNCHER'
+write_launcher() {
+    cat >"$1" <<'LAUNCHER'
 #!/bin/sh
 set -eu
 launcher_path=$(readlink -f -- "$0")
@@ -317,11 +290,11 @@ if [ "${1:-}" = --desktop-session ]; then
 fi
 exec "$release_dir/music-ui" "$@"
 LAUNCHER
-    chmod 755 "$release_dir/launch"
+    chmod 755 "$1"
+}
 
-    launcher_stage=$(mktemp -d "$bin_dir/.youtui-launch.XXXXXXXX")
+stage_desktop_entry() {
     desktop_stage=$(mktemp "$apps_dir/.youtui-desktop.XXXXXXXX")
-    ln -s "$release_dir/launch" "$launcher_stage/youtui"
     "$python" - "$launcher" >"$desktop_stage" <<'DESKTOP'
 import sys
 
@@ -329,6 +302,8 @@ launcher = sys.argv[1]
 if any(character in launcher for character in "\r\n"):
     sys.exit("Путь к команде не должен содержать перевод строки.")
 
+# GIO validates the executable name before expanding Exec field codes.
+command_prefix = "env " if "%" in launcher else ""
 # Exec quoting is applied after the desktop entry's own escaping.
 launcher = launcher.replace("%", "%%")
 quoted = "".join("\\" + character if character in '"`$\\' else character for character in launcher)
@@ -338,15 +313,112 @@ print("Type=Application")
 print("Name=YouTui-music")
 print("Comment=Terminal player for YouTube Music")
 print("Comment[ru]=Терминальный плеер YouTube Music")
-print(f'Exec="{quoted}" --desktop')
+print(f'Exec={command_prefix}"{quoted}" --desktop')
 print("Icon=multimedia-player")
 print("Terminal=false")
 print("Categories=AudioVideo;Audio;Player;")
 print("X-YouTuiMusic-Installer=true")
 DESKTOP
     chmod 644 "$desktop_stage"
+}
+
+update_launcher() {
+    prepare_paths
+    check_entry_points 4
+
+    installed_command=$launcher
+    if [ ! -L "$launcher" ]; then
+        installed_command=$legacy_launcher
+    fi
+    managed_launcher "$installed_command" || fail_with_status 3 'Установка YouTui-music не найдена.'
+    installed_launcher=$(readlink -f -- "$installed_command") ||
+        fail_with_status 3 'Не удалось определить путь к установленному лаунчеру.'
+    installed_release=${installed_launcher%/*}
+    release_root=$(readlink -f -- "$releases_dir") ||
+        fail_with_status 3 'Не удалось определить каталог установленных версий.'
+    case "${installed_release##*/}" in
+        install.*) ;;
+        *) fail_with_status 3 'Установленная версия YouTui-music не найдена.' ;;
+    esac
+    if [ "${installed_release%/*}" != "$release_root" ] ||
+        [ "${installed_launcher##*/}" != launch ] ||
+        [ ! -x "$installed_release/music-ui" ]; then
+        fail_with_status 3 'Установленная версия YouTui-music не найдена.'
+    fi
+    python=$installed_release/venv/bin/python
+    [ -x "$python" ] || fail_with_status 3 'Окружение Python установленного плеера не найдено.'
+
+    prepare_cleanup
+    mkdir -p "$apps_dir"
+    launcher_script_stage=$(mktemp "$installed_release/.launch.XXXXXXXX")
+    write_launcher "$launcher_script_stage"
+    stage_desktop_entry
+
+    check_entry_points 4
+    if [ "$installed_command" = "$legacy_launcher" ] && [ ! -L "$launcher" ]; then
+        ln -sT "$installed_launcher" "$launcher"
+    fi
+    # Rename both files so readers can keep using an already opened launcher.
+    mv -fT "$launcher_script_stage" "$installed_launcher"
+    mv -fT "$desktop_stage" "$desktop_entry"
+    printf '%s\n' 'Launcher and desktop entry updated / Лаунчер и ярлык обновлены.'
+}
+
+install_player() {
+    source_ref=refs/heads/main
+    case ${YOUTUI_REF:-main} in
+        main) ;;
+        *[!v.0-9]*) fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.' ;;
+        v[0-9]*)
+            printf '%s\n' "$YOUTUI_REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
+                fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.'
+            source_ref=refs/tags/$YOUTUI_REF
+            ;;
+        *) fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.' ;;
+    esac
+
+    prepare_paths
+    check_entry_points
+    prepare_cleanup
+    keep_release=0
+
+    install_system_dependencies
+    for dependency in curl tar gzip mpv ffmpeg timeout mktemp install readlink; do
+        have "$dependency" || fail "Не удалось установить $dependency."
+    done
+    compiler_ready || fail 'Не удалось подготовить компилятор C и системные заголовки.'
+    python=$(find_python) || fail 'Нужен Python 3.10 или новее с модулями venv и ensurepip.'
+
+    mkdir -p "$bin_dir" "$apps_dir" "$releases_dir"
+    work_dir=$(mktemp -d)
+    work_dir=$(CDPATH= cd -P "$work_dir" && pwd -P)
+    prepare_rust
+    release_dir=$(mktemp -d "$releases_dir/install.XXXXXXXX")
+    source_dir=$work_dir/source
+    archive=$work_dir/source.tar.gz
+    mkdir "$source_dir"
+
+    printf '%s\n' 'Загружаем исходники YouTui-music…'
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --output "$archive" \
+        "https://codeload.github.com/nonezy/YouTui-music/tar.gz/$source_ref"
+    tar -xzf "$archive" --strip-components=1 -C "$source_dir"
+
+    printf '%s\n' 'Создаём окружение Python…'
+    "$python" -m venv "$release_dir/venv"
+    prepare_deno
+    "$release_dir/venv/bin/python" -m pip --disable-pip-version-check install -r "$source_dir/requirements.txt"
+
+    printf '%s\n' 'Собираем плеер…'
+    (cd "$source_dir" && cargo build --release --locked --target-dir "$work_dir/target")
+    install -m 755 "$work_dir/target/release/music-ui" "$release_dir/music-ui"
+    write_launcher "$release_dir/launch"
+
+    launcher_stage=$(mktemp -d "$bin_dir/.youtui-launch.XXXXXXXX")
+    ln -s "$release_dir/launch" "$launcher_stage/youtui"
+    stage_desktop_entry
 
     # Previous releases remain available to instances already running.
+    check_entry_points
     keep_release=1
     if ! mv -fT "$launcher_stage/youtui" "$launcher"; then
         keep_release=0
@@ -365,4 +437,8 @@ DESKTOP
     esac
 }
 
-install_player
+case "$#:${1:-}" in
+    0:) install_player ;;
+    1:--launcher-only) update_launcher ;;
+    *) fail 'Usage: sh install.sh [--launcher-only]' ;;
+esac

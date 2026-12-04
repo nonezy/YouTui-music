@@ -464,13 +464,21 @@ fn draw_base(f: &mut Frame, a: &mut App) {
     }
 
     footer(f, a, bottom);
-    let message = if a.notice.is_empty() {
+    let update_message;
+    let message = if !a.notice.is_empty() {
+        &a.notice
+    } else if let Some(tag) = a.available_update() {
+        update_message = format!(
+            "{} {tag} · {}",
+            a.t("Доступна версия", "New version"),
+            a.t("s Настройки", "s Settings")
+        );
+        &update_message
+    } else {
         a.t(
             "? Справка   Tab Фокус   g Обложки   q Выход",
             "? Help   Tab Focus   g Artwork   q Quit",
         )
-    } else {
-        &a.notice
     };
     text(f, 2, h - 1, w - 4, message, MUTED);
     a.hits.retain_mut(|(_, hit, _)| {
@@ -1544,6 +1552,7 @@ fn modal(f: &mut Frame, a: &mut App) {
     });
     let content = r(rect.x + 2, rect.y + 2, w - 4, h - 3);
     let mut rows = Vec::new();
+    let mut settings_status = None;
     let (title, body) = match a.dialog.as_ref().unwrap() {
         Dialog::Help => (
             a.t("Клавиши", "Keyboard shortcuts"),
@@ -1780,13 +1789,32 @@ fn modal(f: &mut Frame, a: &mut App) {
                     }
                 ),
                 a.t("Язык / Language  Русский", "Language  English").into(),
+                a.t("Проверить обновления", "Check for updates").into(),
+                a.t("Обновить лаунчер", "Update launcher").into(),
             ];
+            let show_status =
+                usize::from(content.height) >= entries.len() + 2 || a.setting >= entries.len() - 2;
+            let reserved = if show_status { 2 } else { 0 };
+            let visible = usize::from(content.height - reserved).min(entries.len());
+            let start = (a.setting + 1).saturating_sub(visible);
             rows.extend(
                 entries
                     .into_iter()
                     .enumerate()
-                    .map(|(i, entry)| (DialogAction::Row(i), i as u16, entry, i == a.setting)),
+                    .skip(start)
+                    .take(visible)
+                    .map(|(i, entry)| {
+                        (
+                            DialogAction::Row(i),
+                            (i - start) as u16,
+                            entry,
+                            i == a.setting,
+                        )
+                    }),
             );
+            if show_status {
+                settings_status = Some((a.release_message(), a.launcher_message()));
+            }
             (a.t("Настройки", "Settings"), String::new())
         }
         Dialog::Deps(s) => (a.t("Зависимости", "Dependencies"), s.clone()),
@@ -1828,6 +1856,24 @@ fn modal(f: &mut Frame, a: &mut App) {
         };
         write(f, line, &format!("{prefix}{label}"), foreground, background);
         a.dialog_hits.push((action, line));
+    }
+    if let Some((release, launcher)) = settings_status {
+        text(
+            f,
+            content.x,
+            content.bottom() - 2,
+            content.width,
+            &release,
+            MUTED,
+        );
+        text(
+            f,
+            content.x,
+            content.bottom() - 1,
+            content.width,
+            launcher,
+            MUTED,
+        );
     }
     let dismiss = r(rect.right() - 4, rect.y, 3, 1);
     write(f, dismiss, " × ", ACC, PANEL);

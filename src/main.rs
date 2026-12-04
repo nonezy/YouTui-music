@@ -6,6 +6,7 @@ mod icons;
 mod model;
 mod session;
 mod ui;
+mod updates;
 use anyhow::{Context, Result};
 use app::App;
 use backend::*;
@@ -123,6 +124,7 @@ fn main() -> Result<()> {
     a.load_home();
     a.refresh_account_playlists();
     a.pump();
+    a.check_updates();
     let outcome = (|| -> Result<()> {
         let mut dirty = true;
         while !a.quit && !interrupted.load(Ordering::Relaxed) && io::stdout().is_terminal() {

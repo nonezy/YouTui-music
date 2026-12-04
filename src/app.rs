@@ -3,6 +3,7 @@ use crate::{
     catalog::{self, BrowseTarget, CatalogItem, CatalogResponse, HomeShelf, SearchFilter, Target},
     model::*,
     session::Session,
+    updates,
 };
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -200,6 +201,14 @@ pub struct AudioDevice {
     pub name: String,
     pub description: String,
 }
+#[derive(Default)]
+enum UpdateStatus<T> {
+    #[default]
+    Idle,
+    Working,
+    Finished(Result<T, updates::Error>),
+}
+
 pub struct App {
     pub lib: Library,
     pub cfg: Config,
@@ -215,6 +224,8 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub dialog_hits: Vec<(DialogAction, Rect)>,
     pub setting: usize,
+    release_status: UpdateStatus<Option<String>>,
+    launcher_status: UpdateStatus<()>,
     login_req: Option<u64>,
     home: Vec<HomeShelf>,
     pub home_active: Option<usize>,
@@ -266,6 +277,8 @@ pub const FILTERS: [(&str, &str); 4] = [
 ];
 const PROXY_SETTING: usize = 6;
 const LANGUAGE_SETTING: usize = 7;
+const CHECK_UPDATE_SETTING: usize = 8;
+const UPDATE_LAUNCHER_SETTING: usize = 9;
 const PROXY_SAVE_ROW: usize = 4;
 impl App {
     pub fn new(
@@ -296,6 +309,8 @@ impl App {
             dialog: None,
             dialog_hits: vec![],
             setting: 0,
+            release_status: UpdateStatus::Idle,
+            launcher_status: UpdateStatus::Idle,
             login_req: None,
             home: vec![],
             home_active: Some(0),
@@ -346,6 +361,63 @@ impl App {
 
     pub fn t(&self, ru: &'static str, en: &'static str) -> &'static str {
         self.cfg.language.text(ru, en)
+    }
+
+    pub fn check_updates(&mut self) {
+        if matches!(self.release_status, UpdateStatus::Working) {
+            return;
+        }
+        self.release_status = UpdateStatus::Working;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Event::ReleaseChecked(updates::check()));
+        });
+    }
+
+    fn update_launcher(&mut self) {
+        if matches!(self.launcher_status, UpdateStatus::Working) {
+            return;
+        }
+        self.launcher_status = UpdateStatus::Working;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Event::LauncherUpdated(updates::update_launcher()));
+        });
+    }
+
+    pub fn available_update(&self) -> Option<&str> {
+        match &self.release_status {
+            UpdateStatus::Finished(Ok(Some(tag))) => Some(tag),
+            _ => None,
+        }
+    }
+
+    pub fn release_message(&self) -> String {
+        let version = updates::VERSION;
+        match &self.release_status {
+            UpdateStatus::Idle => format!("YouTui-music v{version}"),
+            UpdateStatus::Working => self
+                .t("Проверяем релизы GitHub…", "Checking GitHub releases…")
+                .into(),
+            UpdateStatus::Finished(Ok(Some(tag))) => {
+                let available = self.t("Доступна", "Available");
+                format!("v{version} · {available} {tag}")
+            }
+            UpdateStatus::Finished(Ok(None)) => {
+                let current = self.t("Актуальная версия", "Up to date");
+                format!("{current} · v{version}")
+            }
+            UpdateStatus::Finished(Err(error)) => error.message(self.cfg.language).into(),
+        }
+    }
+
+    pub fn launcher_message(&self) -> &'static str {
+        match self.launcher_status {
+            UpdateStatus::Idle => "",
+            UpdateStatus::Working => self.t("Обновляем лаунчер…", "Updating the launcher…"),
+            UpdateStatus::Finished(Ok(())) => self.t("Лаунчер обновлён", "Launcher updated"),
+            UpdateStatus::Finished(Err(error)) => error.message(self.cfg.language),
+        }
     }
 
     pub fn item_title<'a>(&self, item: &'a Item) -> &'a str {
@@ -1242,6 +1314,8 @@ impl App {
                     self.dialog = Some(Dialog::Deps(s))
                 }
             }
+            Event::ReleaseChecked(result) => self.release_status = UpdateStatus::Finished(result),
+            Event::LauncherUpdated(result) => self.launcher_status = UpdateStatus::Finished(result),
             Event::WriteError(error) => {
                 self.notice = format!(
                     "{} · {error}",
@@ -1720,7 +1794,7 @@ impl App {
             },
             Dialog::Settings => match k {
                 K::Up => self.setting = self.setting.saturating_sub(1),
-                K::Down => self.setting = (self.setting + 1).min(LANGUAGE_SETTING),
+                K::Down => self.setting = (self.setting + 1).min(UPDATE_LAUNCHER_SETTING),
                 K::Enter | K::Left | K::Right => match self.setting {
                     0 => {
                         self.dialog = Some(Dialog::Text(
@@ -1755,6 +1829,8 @@ impl App {
                         return;
                     }
                     LANGUAGE_SETTING => self.toggle_language(),
+                    CHECK_UPDATE_SETTING if k == K::Enter => self.check_updates(),
+                    UPDATE_LAUNCHER_SETTING if k == K::Enter => self.update_launcher(),
                     4 => {
                         if k == K::Enter {
                             let selected = match self.cfg.session() {
@@ -1766,7 +1842,7 @@ impl App {
                             return;
                         }
                     }
-                    _ => {
+                    3 => {
                         let tx = self.tx.clone();
                         let language = self.cfg.language;
                         thread::spawn(move || {
@@ -1812,6 +1888,7 @@ impl App {
                         self.dialog = Some(Dialog::Deps(self.t("Проверяем…", "Checking…").into()));
                         return;
                     }
+                    _ => {}
                 },
                 _ => {}
             },
@@ -2701,6 +2778,54 @@ mod tests {
             .unwrap()
             .1;
         a.click(area.x, area.y);
+    }
+
+    #[test]
+    fn update_settings_fit_and_show_separate_results() -> anyhow::Result<()> {
+        let mut a = app();
+        a.cfg.language = Language::English;
+        key(&mut a, 's');
+        let mut terminal = Terminal::new(TestBackend::new(46, 15))?;
+        for _ in 0..CHECK_UPDATE_SETTING {
+            a.key(KeyEvent::from(K::Down));
+        }
+        a.event(Event::ReleaseChecked(Ok(Some("v1.2.3".into()))));
+        terminal.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        assert!(
+            a.dialog_hits
+                .iter()
+                .any(|(action, _)| *action == DialogAction::Row(CHECK_UPDATE_SETTING))
+        );
+        assert_eq!(a.available_update(), Some("v1.2.3"));
+
+        a.key(KeyEvent::from(K::Down));
+        a.event(Event::LauncherUpdated(Ok(())));
+        terminal.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for label in [
+            "Check for updates",
+            "Update launcher",
+            "Available v1.2.3",
+            "Launcher updated",
+        ] {
+            assert!(screen.contains(label), "{label}");
+        }
+        assert!(
+            a.dialog_hits
+                .iter()
+                .any(|(action, _)| *action == DialogAction::Row(UPDATE_LAUNCHER_SETTING))
+        );
+
+        a.event(Event::ReleaseChecked(Err(updates::Error::Fetch)));
+        assert_eq!(a.release_message(), "Could not reach GitHub");
+        assert_eq!(a.launcher_message(), "Launcher updated");
+        Ok(())
     }
 
     #[test]
