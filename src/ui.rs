@@ -4,6 +4,7 @@ use crate::{
     graphics::{Image, Placement},
     icons::{Icon, IconTone},
     model::*,
+    session::Session,
 };
 use ratatui::{
     Frame,
@@ -339,19 +340,19 @@ fn cover_art(
     }
 }
 
-fn kind(item: &Item) -> &str {
+fn kind(item: &Item, language: Language) -> &'static str {
     match item.kind.as_str() {
-        "song" => "Трек",
-        "album" => "Альбом",
-        "artist" => "Артист",
-        "playlist" | "local" => "Плейлист",
+        "song" => language.text("Трек", "Track"),
+        "album" => language.text("Альбом", "Album"),
+        "artist" => language.text("Артист", "Artist"),
+        "playlist" | "local" => language.text("Плейлист", "Playlist"),
         _ => "",
     }
 }
 
-fn subtitle(item: &Item) -> &str {
+fn subtitle(item: &Item, language: Language) -> &str {
     if item.artist.is_empty() {
-        kind(item)
+        kind(item, language)
     } else {
         &item.artist
     }
@@ -376,7 +377,14 @@ fn draw_base(f: &mut Frame, a: &mut App) {
     a.visible_art.clear();
     fill(f, area, BG);
     if w < 46 || h < 15 {
-        text(f, 0, 0, w, "Увеличьте окно до 46×15", ACC);
+        text(
+            f,
+            0,
+            0,
+            w,
+            a.t("Увеличьте окно до 46×15", "Resize the window to 46×15"),
+            ACC,
+        );
         return;
     }
 
@@ -400,19 +408,29 @@ fn draw_base(f: &mut Frame, a: &mut App) {
         Control::Wave,
         r(wave_x, 1, 10, 1),
         Icon::AudioLines,
-        "Волна",
+        a.t("Волна", "Wave"),
         IconState::Secondary,
     );
     if !a.expanded {
-        button(f, a, Control::Search, r(w - 11, 1, 9, 1), " / Поиск", PANEL);
+        button(
+            f,
+            a,
+            Control::Search,
+            r(w - 11, 1, 9, 1),
+            a.t(" / Поиск", " / Search"),
+            PANEL,
+        );
     }
     line(f, r(2, 2, w - 4, 1), EDGE);
     if !a.expanded {
         let mut x = 2;
-        for (i, label) in ["Главная", "Поиск", "Медиатека", "Загрузки"]
-            .iter()
-            .enumerate()
-        {
+        let tabs = [
+            a.t("Главная", "Home"),
+            a.t("Поиск", "Search"),
+            a.t("Медиатека", "Library"),
+            a.t("Загрузки", "Downloads"),
+        ];
+        for (i, label) in tabs.into_iter().enumerate() {
             let label = format!(" {label} ");
             let width = Line::raw(&label).width() as u16;
             button(
@@ -447,7 +465,10 @@ fn draw_base(f: &mut Frame, a: &mut App) {
 
     footer(f, a, bottom);
     let message = if a.notice.is_empty() {
-        "? Справка   Tab Фокус   g Обложки   q Выход"
+        a.t(
+            "? Справка   Tab Фокус   g Обложки   q Выход",
+            "? Help   Tab Focus   g Artwork   q Quit",
+        )
     } else {
         &a.notice
     };
@@ -488,7 +509,7 @@ fn row_text(f: &mut Frame, a: &App, area: Rect, item: &Item, index: usize, backg
     title(
         f,
         r(area.x, area.y, area.width, 1),
-        &format!("{marker}{}", item.title),
+        &format!("{marker}{}", a.item_title(item)),
         if focused || playing { ACC } else { TEXT },
         background,
     );
@@ -496,7 +517,7 @@ fn row_text(f: &mut Frame, a: &App, area: Rect, item: &Item, index: usize, backg
         write(
             f,
             r(area.x, area.y + 1, area.width, 1),
-            subtitle(item),
+            subtitle(item, a.cfg.language),
             MUTED,
             background,
         );
@@ -565,7 +586,7 @@ fn show_rows(f: &mut Frame, a: &mut App, area: Rect, rows: &[Item], step: u16) {
     let first = (a.index() + 1).saturating_sub(capacity);
     for (index, item) in rows.iter().enumerate().skip(first).take(capacity) {
         let detail = if item.kind != "song" {
-            kind(item).into()
+            kind(item, a.cfg.language).into()
         } else if item.seconds > 0 {
             clock(item.seconds as f64)
         } else {
@@ -598,7 +619,7 @@ fn home(f: &mut Frame, a: &mut App, body: Rect) {
     title(
         f,
         r(body.x, body.y, body.width, 1),
-        "Продолжить слушать",
+        a.t("Продолжить слушать", "Continue listening"),
         TEXT,
         BG,
     );
@@ -608,7 +629,10 @@ fn home(f: &mut Frame, a: &mut App, body: Rect) {
             body.x,
             body.y + 1,
             body.width,
-            "Здесь появятся сыгранные треки",
+            a.t(
+                "Здесь появятся сыгранные треки",
+                "Played tracks will appear here",
+            ),
             MUTED,
         );
     } else {
@@ -654,7 +678,13 @@ fn home(f: &mut Frame, a: &mut App, body: Rect) {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let sidebar = (body.width / 3).clamp(14, 29);
-    title(f, r(body.x, y, sidebar, 1), "Подборки", TEXT, BG);
+    title(
+        f,
+        r(body.x, y, sidebar, 1),
+        a.t("Подборки", "Recommendations"),
+        TEXT,
+        BG,
+    );
     let highlighted = if let Control::HomeShelf(index) = a.focus {
         index
     } else {
@@ -691,7 +721,7 @@ fn home(f: &mut Frame, a: &mut App, body: Rect) {
     );
     if rows.len() == recent || content.height < 4 {
         let status = if a.home_state.is_empty() {
-            "Пока пусто"
+            a.t("Пока пусто", "Nothing here yet")
         } else {
             &a.home_state
         };
@@ -755,7 +785,11 @@ fn search(f: &mut Frame, a: &mut App, body: Rect) {
         return;
     }
     let query = if a.query.is_empty() {
-        " / Найти трек, альбом, артиста или плейлист".into()
+        a.t(
+            " / Найти трек, альбом, артиста или плейлист",
+            " / Find a track, album, artist or playlist",
+        )
+        .into()
     } else {
         format!(
             " / {} ▏",
@@ -771,7 +805,8 @@ fn search(f: &mut Frame, a: &mut App, body: Rect) {
         PANEL,
     );
     let mut x = body.x;
-    for (index, filter) in FILTERS.iter().enumerate() {
+    for (index, (ru, en)) in FILTERS.into_iter().enumerate() {
+        let filter = a.t(ru, en);
         let label = format!(" {filter} ");
         let width = label.chars().count() as u16;
         if x + width > body.right() {
@@ -828,7 +863,7 @@ fn search(f: &mut Frame, a: &mut App, body: Rect) {
             write(
                 f,
                 r(panel.x + 2, panel.bottom() - 2, panel.width - 4, 1),
-                subtitle(item),
+                subtitle(item, a.cfg.language),
                 MUTED,
                 PANEL,
             );
@@ -838,22 +873,29 @@ fn search(f: &mut Frame, a: &mut App, body: Rect) {
     }
 }
 
-fn track_count(total: usize) -> String {
-    let noun = match (total % 10, total % 100) {
+fn track_count(total: usize, language: Language) -> String {
+    let ru = match (total % 10, total % 100) {
         (_, 11..=14) => "треков",
         (1, _) => "трек",
         (2..=4, _) => "трека",
         _ => "треков",
     };
-    format!("{total} {noun}")
+    let en = if total == 1 { "track" } else { "tracks" };
+    format!("{total} {}", language.text(ru, en))
 }
 
 fn library(f: &mut Frame, a: &mut App, body: Rect) {
     if body.height < 5 {
         return;
     }
-    title(f, r(body.x, body.y, body.width, 1), "Медиатека", TEXT, BG);
-    let create_label = " + Новый плейлист ";
+    title(
+        f,
+        r(body.x, body.y, body.width, 1),
+        a.t("Медиатека", "Library"),
+        TEXT,
+        BG,
+    );
+    let create_label = a.t(" + Новый плейлист ", " + New playlist ");
     let create_width = Line::raw(create_label).width() as u16;
     button(
         f,
@@ -873,13 +915,16 @@ fn library(f: &mut Frame, a: &mut App, body: Rect) {
     };
     if !a.library_state.is_empty() {
         text(f, body.x, body.y + 1, body.width, &a.library_state, MUTED);
-    } else if a.cfg.firefox {
+    } else if a.cfg.authenticated() {
         text(
             f,
             body.x,
             body.y + 1,
             body.width,
-            "i  Обновить плейлисты YouTube Music",
+            a.t(
+                "i  Обновить плейлисты YouTube Music",
+                "i  Refresh YouTube Music playlists",
+            ),
             MUTED,
         );
     }
@@ -939,7 +984,7 @@ fn library(f: &mut Frame, a: &mut App, body: Rect) {
             &if item.kind == "playlist" {
                 "YouTube Music".into()
             } else {
-                track_count(total)
+                track_count(total, a.cfg.language)
             },
             MUTED,
             background,
@@ -1044,14 +1089,14 @@ fn collection_view(f: &mut Frame, a: &mut App, body: Rect) {
         title(
             f,
             r(body.x + 3, body.y, body.width.saturating_sub(3), 1),
-            &item.title,
+            a.item_title(&item),
             TEXT,
             BG,
         );
         if body.height >= 6 {
             art(f, a, r(body.x, y, 6, 3), Some(&item));
-            let play = " ▶ Воспроизвести ";
-            let enqueue = " + В очередь ";
+            let play = a.t(" ▶ Воспроизвести ", " ▶ Play all ");
+            let enqueue = a.t(" + В очередь ", " + Queue all ");
             let play_area = r(body.x + 8, y, Line::raw(play).width() as u16, 1);
             let enqueue_area = r(
                 play_area.right() + 2,
@@ -1064,21 +1109,27 @@ fn collection_view(f: &mut Frame, a: &mut App, body: Rect) {
             y += 4;
         }
     } else {
-        title(f, r(body.x, body.y, body.width, 1), "Загрузки", TEXT, BG);
+        title(
+            f,
+            r(body.x, body.y, body.width, 1),
+            a.t("Загрузки", "Downloads"),
+            TEXT,
+            BG,
+        );
     }
     let area = r(body.x, y, body.width, body.bottom().saturating_sub(y));
     let rows = a.rows();
     if rows.is_empty() {
         let label = if let Some(page) = a.pages.last() {
             if page.busy {
-                "Загрузка…"
+                a.t("Загрузка…", "Loading…")
             } else if page.error.is_empty() {
-                "Пока пусто"
+                a.t("Пока пусто", "Nothing here yet")
             } else {
                 &page.error
             }
         } else {
-            "Сохранённых треков пока нет"
+            a.t("Сохранённых треков пока нет", "No downloaded tracks yet")
         };
         message(f, area, label);
         return;
@@ -1088,10 +1139,10 @@ fn collection_view(f: &mut Frame, a: &mut App, body: Rect) {
         let first = (a.index() + 1).saturating_sub(capacity);
         for (index, item) in rows.iter().enumerate().skip(first).take(capacity) {
             let job = &a.lib.jobs[index];
-            let status = job.status.clone();
+            let status = a.cfg.language.job_status(&job.status).to_owned();
             let mut item = item.clone();
             if !job.error.is_empty() {
-                item.artist = job.error.clone();
+                item.artist = a.cfg.language.job_status(&job.error).into();
             }
             media_row(
                 f,
@@ -1170,20 +1221,21 @@ fn player_view(f: &mut Frame, a: &mut App, body: Rect) {
     let meta_width = queue.right().saturating_sub(meta_x + 1);
     if panel_height >= 4 {
         let status = if a.pending {
-            "ОТКРЫВАЕТСЯ"
+            a.t("ОТКРЫВАЕТСЯ", "OPENING")
         } else if a.playing && !a.paused {
-            "СЕЙЧАС ИГРАЕТ"
+            a.t("СЕЙЧАС ИГРАЕТ", "NOW PLAYING")
         } else if a.paused && a.playing {
-            "НА ПАУЗЕ"
+            a.t("НА ПАУЗЕ", "PAUSED")
         } else {
-            "ТЕКУЩИЙ ТРЕК"
+            a.t("ТЕКУЩИЙ ТРЕК", "CURRENT TRACK")
         };
         write(f, r(meta_x, queue.y, meta_width, 1), status, ACC, PANEL);
     }
     let track_y = queue.y + u16::from(panel_height >= 4);
-    let track_title = current
-        .as_ref()
-        .map_or("Трек не выбран", |item| item.title.as_str());
+    let track_title = current.as_ref().map_or(
+        a.t("Трек не выбран", "No track selected"),
+        |item| item.title.as_str(),
+    );
     title(
         f,
         r(meta_x, track_y, meta_width, 1),
@@ -1205,7 +1257,7 @@ fn player_view(f: &mut Frame, a: &mut App, body: Rect) {
         title(
             f,
             r(queue.x, heading_y, queue.width, 1),
-            &format!("Очередь  ·  {}", a.lib.queue.len()),
+            &format!("{}  ·  {}", a.t("Очередь", "Queue"), a.lib.queue.len()),
             TEXT,
             BG,
         );
@@ -1217,7 +1269,14 @@ fn player_view(f: &mut Frame, a: &mut App, body: Rect) {
         );
         let rows = a.rows();
         if rows.is_empty() {
-            message(f, list, "Очередь пуста · e добавить трек");
+            message(
+                f,
+                list,
+                a.t(
+                    "Очередь пуста · e добавить трек",
+                    "Queue is empty · e to add a track",
+                ),
+            );
         } else {
             let step = match list.height {
                 0 | 1 => 1,
@@ -1240,11 +1299,17 @@ fn player_actions(f: &mut Frame, a: &mut App, area: Rect, current: Option<&Item>
         })
         .map(|job| job.status.as_str());
     let (download, download_label, download_state) = match status {
-        Some("Готово") => (Icon::Check, "Скачано", IconState::Disabled),
-        Some("Ожидает" | "Загружается") => {
-            (Icon::Loader, "Загрузка", IconState::Disabled)
-        }
-        _ => (Icon::Download, "Скачать", IconState::Secondary),
+        Some("Готово") => (Icon::Check, a.t("Скачано", "Saved"), IconState::Disabled),
+        Some("Ожидает" | "Загружается") => (
+            Icon::Loader,
+            a.t("Загрузка", "Fetching"),
+            IconState::Disabled,
+        ),
+        _ => (
+            Icon::Download,
+            a.t("Скачать", "Download"),
+            IconState::Secondary,
+        ),
     };
     let vote = current
         .and_then(|track| a.lib.reactions.get(&track.id))
@@ -1254,7 +1319,7 @@ fn player_actions(f: &mut Frame, a: &mut App, area: Rect, current: Option<&Item>
         (
             Control::Like,
             Icon::ThumbsUp,
-            "Лайк",
+            a.t("Лайк", "Like"),
             if vote == Some(1) {
                 IconState::Selected
             } else {
@@ -1264,7 +1329,7 @@ fn player_actions(f: &mut Frame, a: &mut App, area: Rect, current: Option<&Item>
         (
             Control::Dislike,
             Icon::ThumbsDown,
-            "Дизлайк",
+            a.t("Дизлайк", "Dislike"),
             if vote == Some(-1) {
                 IconState::Selected
             } else {
@@ -1274,7 +1339,7 @@ fn player_actions(f: &mut Frame, a: &mut App, area: Rect, current: Option<&Item>
         (
             Control::Add,
             Icon::ListPlus,
-            "В список",
+            a.t("В список", "Add to"),
             IconState::Secondary,
         ),
     ];
@@ -1319,9 +1384,10 @@ fn footer(f: &mut Frame, a: &mut App, y: u16) {
     let meta_right = if wide { transport.x - 3 } else { w - 17 };
     let meta_width = meta_right - 9;
     let current = a.lib.current.clone();
-    let track_title = current
-        .as_ref()
-        .map_or("Трек не выбран", |item| item.title.as_str());
+    let track_title = current.as_ref().map_or(
+        a.t("Трек не выбран", "No track selected"),
+        |item| item.title.as_str(),
+    );
     let thumb = if wide {
         r(2, meta_y, 6, 3)
     } else {
@@ -1357,9 +1423,9 @@ fn footer(f: &mut Frame, a: &mut App, y: u16) {
     }
 
     let (icon, label) = if a.expanded {
-        (Icon::ChevronDown, "Свернуть")
+        (Icon::ChevronDown, a.t("Свернуть", "Collapse"))
     } else {
-        (Icon::ChevronUp, "Очередь")
+        (Icon::ChevronUp, a.t("Очередь", "Queue"))
     };
     icon_button(
         f,
@@ -1480,33 +1546,88 @@ fn modal(f: &mut Frame, a: &mut App) {
     let mut rows = Vec::new();
     let (title, body) = match a.dialog.as_ref().unwrap() {
         Dialog::Help => (
-            "Клавиши",
+            a.t("Клавиши", "Keyboard shortcuts"),
             [
-                "1–4  вкладки       / поиск        f фильтр",
-                "Tab / Shift+Tab  фокус     Enter  действие",
-                "Стрелки  выбор    ← → на полосе  ±10 секунд",
-                "Space  пауза      p  плеер       n / b  треки",
-                "+ / −  громкость    g  HD / Pixelation    i  импорт",
-                "e  в очередь      J / K  сдвинуть в очереди",
-                "x  удалить из списка / отменить загрузку",
-                "d  скачать        l / u  лайк / дизлайк",
-                "a  в плейлист     c  создать     r  переименовать",
-                "w  Волна          s  настройки   r  повтор",
-                "Esc  назад        q  выход",
+                a.t(
+                    "1–4  вкладки       / поиск        f фильтр",
+                    "1–4  tabs       / search       f filter",
+                ),
+                a.t(
+                    "Tab / Shift+Tab  фокус     Enter  действие",
+                    "Tab / Shift+Tab  focus     Enter  activate",
+                ),
+                a.t(
+                    "Стрелки  выбор    ← → на полосе  ±10 секунд",
+                    "Arrows  select    ← → on seek bar  ±10 seconds",
+                ),
+                a.t(
+                    "Space  пауза      p  плеер       n / b  треки",
+                    "Space  pause      p  player    n / b  skip tracks",
+                ),
+                a.t(
+                    "+ / −  громкость    g  HD / Pixelation    i  импорт",
+                    "+ / −  volume     g  HD / Pixelation    i  import",
+                ),
+                a.t(
+                    "e  в очередь      J / K  сдвинуть в очереди",
+                    "e  queue track    J / K  move in queue",
+                ),
+                a.t(
+                    "x  удалить из списка / отменить загрузку",
+                    "x  remove from list / cancel download",
+                ),
+                a.t(
+                    "d  скачать        l / u  лайк / дизлайк",
+                    "d  download       l / u  like / dislike",
+                ),
+                a.t(
+                    "a  в плейлист     c  создать     r  переименовать",
+                    "a  add to playlist   c  create    r  rename",
+                ),
+                a.t(
+                    "w  Волна          s  настройки   r  повтор",
+                    "w  Wave           s  settings   r  retry",
+                ),
+                a.t("Esc  назад        q  выход", "Esc  back         q  quit"),
             ]
             .join("\n"),
         ),
         Dialog::Text(input @ TextInput::Proxy(..), s) => (
-            input.label(),
-            format!("› {s}▏\n\nEnter  сохранить поле\nCtrl+U  очистить     Esc  назад"),
+            input.label(a.cfg.language),
+            format!(
+                "› {s}▏\n\n{}",
+                a.t(
+                    "Enter  сохранить поле\nCtrl+U  очистить     Esc  назад",
+                    "Enter  save field\nCtrl+U  clear       Esc  back",
+                )
+            ),
+        ),
+        Dialog::Text(input @ TextInput::CookieFile, s) => (
+            input.label(a.cfg.language),
+            format!(
+                "› {s}▏\n\n{}",
+                a.t(
+                    "Абсолютный путь к файлу Netscape\nEnter  войти    Ctrl+U  очистить",
+                    "Absolute path to a Netscape file\nEnter  sign in    Ctrl+U  clear",
+                )
+            ),
         ),
         Dialog::Text(input, s) => (
-            input.label(),
-            format!("› {s}▏\n\nEnter  подтвердить     Esc  закрыть"),
+            input.label(a.cfg.language),
+            format!(
+                "› {s}▏\n\n{}",
+                a.t(
+                    "Enter  подтвердить     Esc  закрыть",
+                    "Enter  confirm      Esc  close"
+                )
+            ),
         ),
         Dialog::Choose(_, n, checked) => {
             let hint = if a.lib.lists.is_empty() {
-                "Создайте плейлист в медиатеке клавишей c"
+                a.t(
+                    "Создайте плейлист в медиатеке клавишей c",
+                    "Press c in Library to create a playlist",
+                )
             } else {
                 let count = usize::from(content.height - 2);
                 let start = ((*n).min(a.lib.lists.len() - 1) + 1).saturating_sub(count);
@@ -1522,19 +1643,19 @@ fn modal(f: &mut Frame, a: &mut App) {
                 rows.push((
                     DialogAction::Apply,
                     content.height - 1,
-                    "Добавить  ↵".into(),
+                    a.t("Добавить  ↵", "Add  ↵").into(),
                     false,
                 ));
-                "Пробел / щелчок — отметить"
+                a.t("Пробел / щелчок — отметить", "Space / click to select")
             };
-            ("Добавить в…", hint.into())
+            (a.t("Добавить в…", "Add to…"), hint.into())
         }
         Dialog::AudioDevices(devices, selected) => {
             let count = usize::from(content.height - 1);
             let first = (selected + 1).saturating_sub(count);
             for (i, device) in devices.iter().enumerate().skip(first).take(count) {
                 let name = if device.name == "auto" {
-                    "Системный выход"
+                    a.t("Системный выход", "System default")
                 } else {
                     &device.description
                 };
@@ -1551,27 +1672,64 @@ fn modal(f: &mut Frame, a: &mut App) {
                 ));
             }
             let hint = if devices.is_empty() {
-                "Запрашиваем устройства mpv…"
+                a.t(
+                    "Запрашиваем устройства mpv…",
+                    "Looking up mpv audio devices…",
+                )
             } else {
-                "↑ ↓ Выбрать   Enter Применить"
+                a.t("↑ ↓ Выбрать   Enter Применить", "↑ ↓ Select   Enter Apply")
             };
-            ("Аудиовыход", hint.into())
+            (a.t("Аудиовыход", "Audio output"), hint.into())
+        }
+        Dialog::Account(selected) => {
+            let active = match a.cfg.session() {
+                Session::Guest => 0,
+                Session::Firefox => 1,
+                Session::CookieFile(_) => 2,
+            };
+            for (i, label) in [
+                a.t("Гостевой режим", "Guest mode"),
+                a.t("Войти через Firefox", "Sign in with Firefox"),
+                a.t("Открыть файл cookies", "Open a cookie file"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let marker = if i == active { " ✓" } else { "" };
+                rows.push((
+                    DialogAction::Row(i),
+                    i as u16 + 1,
+                    format!("{label}{marker}"),
+                    i == *selected,
+                ));
+            }
+            let hint = if a.logging_in() {
+                a.t("Проверяем аккаунт…", "Checking the account…")
+            } else {
+                a.t("Вход в YouTube Music", "YouTube Music sign-in")
+            };
+            (a.t("Аккаунт", "Account"), hint.into())
         }
         Dialog::Proxy(editor) => {
             let config = editor.config;
             let entries = [
                 format!(
-                    "Прокси  {}",
+                    "{}  {}",
+                    a.t("Прокси", "Proxy"),
                     if config.enabled {
-                        "Вкл."
+                        a.t("Вкл.", "On")
                     } else {
-                        "Выкл."
+                        a.t("Выкл.", "Off")
                     }
                 ),
-                format!("Протокол  {}", config.protocol.label()),
-                format!("IP-адрес  {}", config.ip),
-                format!("Порт  {}", config.port),
-                "Сохранить".into(),
+                format!(
+                    "{}  {}",
+                    a.t("Протокол", "Protocol"),
+                    config.protocol.label()
+                ),
+                format!("{}  {}", a.t("IP-адрес", "IP address"), config.ip),
+                format!("{}  {}", a.t("Порт", "Port"), config.port),
+                a.t("Сохранить", "Save").into(),
             ];
             rows.extend(entries.into_iter().enumerate().map(|(i, entry)| {
                 (
@@ -1582,43 +1740,46 @@ fn modal(f: &mut Frame, a: &mut App) {
                 )
             }));
             let hint = if std::env::var_os("MUSIC_UI_PROXY").is_some() {
-                "Маршрут задаёт MUSIC_UI_PROXY"
+                a.t(
+                    "Маршрут задаёт MUSIC_UI_PROXY",
+                    "MUSIC_UI_PROXY overrides this setting",
+                )
             } else {
-                "Применяется при следующем запуске"
+                a.t("Применяется при следующем запуске", "Applies after restart")
             };
-            ("Прокси", hint.into())
+            (a.t("Прокси", "Proxy"), hint.into())
         }
         Dialog::Settings => {
             let cover_mode = a.cfg.cover_mode.label();
             let entries = [
-                format!("Папка  {}", a.cfg.dir.display()),
-                format!("Формат  {}", a.cfg.format),
-                format!("Обложки  {cover_mode}"),
-                "Проверить зависимости".into(),
-                if a.logging_in {
-                    "Проверяем Firefox…"
-                } else if a.cfg.firefox {
-                    "Аккаунт Firefox · выйти"
-                } else {
-                    "Войти через Firefox"
-                }
-                .into(),
+                format!("{}  {}", a.t("Папка", "Folder"), a.cfg.dir.display()),
+                format!("{}  {}", a.t("Формат", "Format"), a.cfg.format),
+                format!("{}  {cover_mode}", a.t("Обложки", "Artwork")),
+                a.t("Проверить зависимости", "Check dependencies").into(),
                 format!(
-                    "Аудиовыход  {}",
+                    "{}  {}",
+                    a.t("Аккаунт", "Account"),
+                    a.cfg.session().label(a.cfg.language)
+                ),
+                format!(
+                    "{}  {}",
+                    a.t("Аудиовыход", "Audio output"),
                     if a.cfg.audio_device == "auto" {
-                        "Системный"
+                        a.t("Системный", "System default")
                     } else {
                         &a.cfg.audio_device
                     }
                 ),
                 format!(
-                    "Прокси  {}",
+                    "{}  {}",
+                    a.t("Прокси", "Proxy"),
                     if a.cfg.proxy.enabled {
-                        "Вкл."
+                        a.t("Вкл.", "On")
                     } else {
-                        "Выкл."
+                        a.t("Выкл.", "Off")
                     }
                 ),
+                a.t("Язык / Language  Русский", "Language  English").into(),
             ];
             rows.extend(
                 entries
@@ -1626,9 +1787,9 @@ fn modal(f: &mut Frame, a: &mut App) {
                     .enumerate()
                     .map(|(i, entry)| (DialogAction::Row(i), i as u16, entry, i == a.setting)),
             );
-            ("Настройки", String::new())
+            (a.t("Настройки", "Settings"), String::new())
         }
-        Dialog::Deps(s) => ("Зависимости", s.clone()),
+        Dialog::Deps(s) => (a.t("Зависимости", "Dependencies"), s.clone()),
     };
     f.render_widget(Clear, rect);
     let block = Block::default()

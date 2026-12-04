@@ -1,6 +1,7 @@
 use crate::{
     backend::{Event, route},
-    model::{Artwork, Item, xdg},
+    model::{Artwork, Item, Language, xdg},
+    session::{PrivateCookies, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -122,7 +123,15 @@ impl Target {
 #[derive(Deserialize)]
 pub struct HomeShelf {
     pub title: String,
+    #[serde(default)]
+    pub title_en: Option<String>,
     pub items: Vec<CatalogItem>,
+}
+
+impl HomeShelf {
+    pub fn title_in(&self, language: Language) -> &str {
+        language.text(&self.title, self.title_en.as_deref().unwrap_or(&self.title))
+    }
 }
 
 pub struct CatalogResponse {
@@ -135,9 +144,14 @@ enum Request {
     Page {
         id: u64,
         target: Target,
-        firefox: bool,
+        session: Session,
+        language: Language,
     },
-    Login,
+    Login {
+        id: u64,
+        session: Session,
+        language: Language,
+    },
     Art(String),
 }
 
@@ -147,48 +161,70 @@ impl Request {
             Self::Page {
                 id,
                 target,
-                firefox,
+                session,
+                language,
             } => {
                 let (op, key, filter) = target.protocol_args();
                 if target == Target::Home {
-                    let result = rpc(op, key, filter, firefox)
+                    let result = rpc(op, key, filter, &session, language)
                         .and_then(|rows| {
-                            serde_json::from_value(rows)
-                                .context("Не удалось прочитать разделы главной")
+                            serde_json::from_value(rows).context(language.text(
+                                "Не удалось прочитать разделы главной",
+                                "Could not read the home sections",
+                            ))
                         })
                         .map_err(|error| error.to_string());
                     return Event::Home(id, result);
                 }
-                let result = rpc(op, key, filter, firefox)
+                let result = rpc(op, key, filter, &session, language)
                     .and_then(|rows| {
-                        serde_json::from_value(rows)
-                            .context("Не удалось прочитать типы записей каталога")
+                        serde_json::from_value(rows).context(language.text(
+                            "Не удалось прочитать типы записей каталога",
+                            "Could not read the catalog entries",
+                        ))
                     })
                     .map_err(|error| error.to_string());
                 Event::Catalog(CatalogResponse { id, target, result })
             }
-            Self::Login => {
-                let result = rpc("login", "", "", true).and_then(|rows| {
+            Self::Login {
+                id,
+                session,
+                language,
+            } => {
+                let result = rpc("login", "", "", &session, language).and_then(|rows| {
                     rows[0]
                         .as_str()
                         .filter(|name| !name.is_empty())
                         .map(str::to_owned)
-                        .context("Аккаунт не подтверждён")
+                        .context(
+                            language.text("Аккаунт не подтверждён", "Could not verify the account"),
+                        )
                 });
-                Event::Login(result.map_err(|error| error.to_string()))
+                Event::Login(id, session, result.map_err(|error| error.to_string()))
             }
             Self::Art(url) => {
                 let cache = xdg("XDG_CACHE_HOME", ".cache");
-                let artwork = rpc("cover", &url, &cache.to_string_lossy(), false)
-                    .ok()
-                    .and_then(|data| serde_json::from_value::<Artwork>(data).ok())
-                    .filter(Artwork::valid);
+                let artwork = rpc(
+                    "cover",
+                    &url,
+                    &cache.to_string_lossy(),
+                    &Session::Guest,
+                    Language::default(),
+                )
+                .ok()
+                .and_then(|data| serde_json::from_value::<Artwork>(data).ok())
+                .filter(Artwork::valid);
                 Event::Art(url, artwork)
             }
         }
     }
 
-    fn unavailable(self, message: String) -> Event {
+    fn unavailable(self, ru: &str, en: &str) -> Event {
+        let language = match &self {
+            Self::Page { language, .. } | Self::Login { language, .. } => *language,
+            Self::Art(_) => Language::default(),
+        };
+        let message = language.text(ru, en).to_owned();
         match self {
             Self::Page {
                 id,
@@ -200,7 +236,7 @@ impl Request {
                 target,
                 result: Err(message),
             }),
-            Self::Login => Event::Login(Err(message)),
+            Self::Login { id, session, .. } => Event::Login(id, session, Err(message)),
             Self::Art(url) => Event::Art(url, None),
         }
     }
@@ -221,36 +257,47 @@ impl Client {
         }
     }
 
-    pub fn request(&self, id: u64, target: Target, firefox: bool) {
+    pub fn request(&self, id: u64, target: Target, session: Session, language: Language) {
         self.submit(
             &self.pages,
             Request::Page {
                 id,
                 target,
-                firefox,
+                session,
+                language,
             },
         );
     }
 
-    pub fn login(&self) {
-        self.submit(&self.pages, Request::Login);
+    pub fn login(&self, id: u64, session: Session, language: Language) {
+        self.submit(
+            &self.pages,
+            Request::Login {
+                id,
+                session,
+                language,
+            },
+        );
     }
     pub fn cover(&self, url: String) {
         self.submit(&self.artwork, Request::Art(url));
     }
 
     fn submit(&self, channel: &SyncSender<Request>, request: Request) {
-        let (request, message) = match channel.try_send(request) {
+        let (request, ru, en) = match channel.try_send(request) {
             Ok(()) => return,
             Err(TrySendError::Full(request)) => (
                 request,
                 "Очередь запросов каталога занята. Повторите запрос.",
+                "The catalog request queue is busy. Try again.",
             ),
-            Err(TrySendError::Disconnected(request)) => {
-                (request, "Обработчик каталога недоступен.")
-            }
+            Err(TrySendError::Disconnected(request)) => (
+                request,
+                "Обработчик каталога недоступен.",
+                "The catalog worker is unavailable.",
+            ),
         };
-        let _ = self.events.send(request.unavailable(message.into()));
+        let _ = self.events.send(request.unavailable(ru, en));
     }
 }
 
@@ -287,7 +334,18 @@ pub fn python() -> PathBuf {
             if v.exists() { v } else { "python3".into() }
         })
 }
-fn rpc(op: &str, key: &str, filter: &str, firefox: bool) -> Result<Value> {
+fn rpc(op: &str, key: &str, filter: &str, session: &Session, language: Language) -> Result<Value> {
+    let cookies = session.temporary_cookies(language)?;
+    let cookie_file = cookies
+        .as_ref()
+        .map(PrivateCookies::path)
+        .map(|path| {
+            path.to_str().context(language.text(
+                "Путь к временному файлу cookies недоступен",
+                "The temporary cookie file path is unavailable",
+            ))
+        })
+        .transpose()?;
     let mut child = route(&mut Command::new("timeout"))
         .arg("30")
         .arg(python())
@@ -296,23 +354,36 @@ fn rpc(op: &str, key: &str, filter: &str, firefox: bool) -> Result<Value> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Запуск каталога")?;
+        .context(language.text("Запуск каталога", "Could not start the catalog"))?;
     serde_json::to_writer(
         child.stdin.take().unwrap(),
-        &json!({"v":1,"op":op,"key":key,"filter":filter,"firefox":firefox}),
+        &json!({"v":1,"op":op,"key":key,"filter":filter,
+            "firefox":*session == Session::Firefox,"cookie_file":cookie_file,"lang":language.code()}),
     )?;
     let out = child.wait_with_output()?;
     ensure!(
         out.status.code() != Some(124),
-        "Каталог YouTube Music не ответил за 30 секунд."
+        "{}",
+        language.text(
+            "Каталог YouTube Music не ответил за 30 секунд.",
+            "The YouTube Music catalog did not respond within 30 seconds."
+        )
     );
     ensure!(
         out.status.success(),
-        "Не удалось выполнить запрос к каталогу ({})",
+        "{} ({})",
+        language.text(
+            "Не удалось выполнить запрос к каталогу",
+            "The catalog request failed"
+        ),
         out.status
     );
     let v: Value = serde_json::from_slice(&out.stdout)?;
-    ensure!(v["v"] == 1, "Версия каталога");
+    ensure!(
+        v["v"] == 1,
+        "{}",
+        language.text("Версия каталога", "Unsupported catalog version")
+    );
     if let Some(e) = v["error"].as_str() {
         bail!("{e}")
     }

@@ -1,6 +1,7 @@
 use crate::{
     catalog::{CatalogResponse, HomeShelf},
     model::*,
+    session::{PrivateCookies, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ pub enum Source {
     Stream { url: String, agent: String },
 }
 pub enum Event {
-    Login(Result<String, String>),
+    Login(u64, Session, Result<String, String>),
     Missing(usize, PathBuf),
     Dependencies(String),
     Catalog(CatalogResponse),
@@ -37,7 +38,7 @@ pub enum Event {
     PlayerError(Option<u64>, String),
     Audio(Value),
     Job(usize, Result<PathBuf, String>),
-    Notice(String),
+    WriteError(String),
 }
 static STARTUP_PROXY: OnceLock<Option<OsString>> = OnceLock::new();
 
@@ -98,56 +99,74 @@ pub fn playback_log(stage: &str, outcome: &str) {
 }
 
 // Keep raw tool messages, URLs, headers and browser credentials out of the log.
-fn failure_kind(message: &str) -> Option<&'static str> {
+fn failure_kind(message: &str, language: Language) -> Option<&'static str> {
     let message = message.to_ascii_lowercase();
     [
         (
             ["sign in to confirm", "not a bot"],
             "Требуется проверка аккаунта YouTube",
+            "YouTube requires account verification",
         ),
         (
             ["video unavailable", "this video is not available"],
             "Запись недоступна в YouTube Music",
+            "Track unavailable on YouTube Music",
         ),
-        (["http error 403", "response 403"], "HTTP 403"),
+        (["http error 403", "response 403"], "HTTP 403", "HTTP 403"),
         (
             ["http error 407", "response 407"],
             "Прокси требует авторизацию",
+            "Proxy authentication required",
         ),
-        (["timed out", "timeout"], "Таймаут подключения"),
+        (
+            ["timed out", "timeout"],
+            "Таймаут подключения",
+            "Connection timed out",
+        ),
         (
             ["could not resolve", "temporary failure in name resolution"],
             "Ошибка DNS",
+            "DNS resolution failed",
         ),
         (
             ["connection refused", "failed to connect"],
             "Нет соединения",
+            "Could not connect",
         ),
-        (["certificate", "ssl error"], "Ошибка TLS"),
+        (["certificate", "ssl error"], "Ошибка TLS", "TLS error"),
         (
             [
                 "requested format is not available",
                 "no video formats found",
             ],
             "Нет доступного формата",
+            "No audio format available",
         ),
         (
             ["failed to initialize audio", "no audio device"],
             "Ошибка аудиовыхода",
+            "Audio output error",
         ),
     ]
     .into_iter()
-    .find(|(patterns, _)| patterns.iter().any(|p| message.contains(p)))
-    .map(|(_, kind)| kind)
+    .find(|(patterns, _, _)| patterns.iter().any(|p| message.contains(p)))
+    .map(|(_, russian, english)| language.text(russian, english))
 }
 
-fn downloader(id: &str, firefox: bool, resolve_only: bool) -> Result<(Command, String)> {
+fn downloader(
+    id: &str,
+    session: &Session,
+    cookies: Option<&PrivateCookies>,
+    resolve_only: bool,
+    language: Language,
+) -> Result<(Command, String)> {
     ensure!(
         id.len() == 11
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-        "Некорректный ID трека"
+        "{}",
+        language.text("Некорректный ID трека", "Invalid track ID")
     );
     let mut c = if resolve_only {
         let mut cmd = Command::new("timeout");
@@ -166,8 +185,14 @@ fn downloader(id: &str, firefox: bool, resolve_only: bool) -> Result<(Command, S
         "-f",
         "bestaudio/best",
     ]);
-    if firefox {
-        c.args(["--cookies-from-browser", "firefox::none"]);
+    match (session, cookies) {
+        (_, Some(cookies)) => {
+            c.arg("--cookies").arg(cookies.path());
+        }
+        (Session::Firefox, _) => {
+            c.args(["--cookies-from-browser", "firefox::none"]);
+        }
+        _ => {}
     }
     Ok((c, format!("https://music.youtube.com/watch?v={id}")))
 }
@@ -175,9 +200,9 @@ const STREAM_CACHE_CAPACITY: usize = 64;
 const STREAM_TTL: Duration = Duration::from_secs(15 * 60);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
-// The proxy environment is fixed for this process. Guest and Firefox links
-// still need separate entries because they can resolve to different sources.
-type StreamKey = (String, bool);
+// The proxy is fixed for this process. Authentication and replacements of a
+// cookie file can change the signed stream returned for the same track.
+type StreamKey = (String, Session, Option<u64>);
 
 #[derive(Default)]
 struct StreamCache {
@@ -234,12 +259,12 @@ fn signed_expiry(url: &str) -> Option<SystemTime> {
 
 static STREAM_CACHE: LazyLock<Mutex<StreamCache>> = LazyLock::new(Mutex::default);
 
-pub fn discard_stream(id: &str, firefox: bool) {
+pub fn discard_stream(id: &str, session: &Session) {
     STREAM_CACHE
         .lock()
         .unwrap()
         .entries
-        .remove(&(id.into(), firefox));
+        .retain(|(video_id, source, _), _| video_id != id || source != session);
 }
 
 pub fn resolve(
@@ -247,17 +272,11 @@ pub fn resolve(
     request: PlaybackRequest,
     t: Item,
     local: Vec<PathBuf>,
-    firefox: bool,
+    session: Session,
     refresh: bool,
+    language: Language,
 ) {
-    let key = (t.id, firefox);
-    {
-        let mut cache = STREAM_CACHE.lock().unwrap();
-        cache.latest_request = Some(request);
-        if refresh {
-            cache.entries.remove(&key);
-        }
-    }
+    STREAM_CACHE.lock().unwrap().latest_request = Some(request);
     thread::spawn(move || {
         let result = (|| -> Result<Source> {
             if let Some(p) = local
@@ -266,16 +285,27 @@ pub fn resolve(
             {
                 return Ok(Source::File(p.clone()));
             }
-            if !refresh
-                && let Some(source) = STREAM_CACHE.lock().unwrap().get(&key, SystemTime::now())
+            let cookies = session.temporary_cookies(language)?;
+            let key = (
+                t.id,
+                session,
+                cookies.as_ref().map(PrivateCookies::revision),
+            );
             {
-                playback_log("yt-dlp", "использована ссылка из кеша");
-                return Ok(source);
+                let mut cache = STREAM_CACHE.lock().unwrap();
+                if refresh {
+                    if cache.latest_request == Some(request) {
+                        cache.entries.remove(&key);
+                    }
+                } else if let Some(source) = cache.get(&key, SystemTime::now()) {
+                    playback_log("yt-dlp", "использована ссылка из кеша");
+                    return Ok(source);
+                }
             }
             if refresh {
                 playback_log("yt-dlp", "обновление отклонённой ссылки");
             }
-            let source = fetch_stream(&key.0, firefox)?;
+            let source = fetch_stream(&key.0, &key.1, cookies.as_ref(), language)?;
             let mut cache = STREAM_CACHE.lock().unwrap();
             if cache.latest_request == Some(request) {
                 cache.insert(key, source.clone(), SystemTime::now());
@@ -286,27 +316,48 @@ pub fn resolve(
     });
 }
 
-fn fetch_stream(id: &str, firefox: bool) -> Result<Source> {
-    let (mut command, watch_url) = downloader(id, firefox, true)?;
+fn fetch_stream(
+    id: &str,
+    session: &Session,
+    cookies: Option<&PrivateCookies>,
+    language: Language,
+) -> Result<Source> {
+    let (mut command, watch_url) = downloader(id, session, cookies, true, language)?;
     let output = command
         .args(["-j", "--", &watch_url])
         .output()
-        .context("Нужен yt-dlp")?;
+        .context(language.text("Нужен yt-dlp", "yt-dlp is required"))?;
     if matches!(output.status.code(), Some(124 | 137)) {
         playback_log("yt-dlp", "таймаут извлечения ссылки");
-        bail!("yt-dlp не получил ссылку за 45 секунд");
+        bail!(
+            "{}",
+            language.text(
+                "yt-dlp не получил ссылку за 45 секунд",
+                "yt-dlp did not resolve the stream within 45 seconds"
+            )
+        );
     }
     if !output.status.success() {
-        let failure = last_error(&output.stderr);
+        let failure = last_error(&output.stderr, language);
         playback_log("yt-dlp", &failure);
         bail!("{failure}");
     }
     let info: Value = serde_json::from_slice(&output.stdout)?;
-    let url = info["url"].as_str().context("Нет ссылки на поток")?;
-    ensure!(url.starts_with("https://"), "Поток недоступен");
+    let url = info["url"]
+        .as_str()
+        .context(language.text("Нет ссылки на поток", "No stream URL received"))?;
+    ensure!(
+        url.starts_with("https://"),
+        "{}",
+        language.text("Поток недоступен", "The stream is unavailable")
+    );
     ensure!(
         signed_expiry(url).is_none_or(|expiry| expiry > SystemTime::now()),
-        "yt-dlp вернул истёкшую ссылку"
+        "{}",
+        language.text(
+            "yt-dlp вернул истёкшую ссылку",
+            "yt-dlp returned an expired stream URL"
+        )
     );
     playback_log("yt-dlp", "ссылка получена");
     Ok(Source::Stream {
@@ -318,10 +369,13 @@ fn fetch_stream(id: &str, firefox: bool) -> Result<Source> {
     })
 }
 
-fn last_error(raw: &[u8]) -> String {
+fn last_error(raw: &[u8], language: Language) -> String {
     let log = String::from_utf8_lossy(raw);
-    failure_kind(&log)
-        .unwrap_or("Ошибка yt-dlp при обращении к YouTube Music")
+    failure_kind(&log, language)
+        .unwrap_or(language.text(
+            "Ошибка yt-dlp при обращении к YouTube Music",
+            "yt-dlp could not reach YouTube Music",
+        ))
         .into()
 }
 pub fn download(
@@ -329,18 +383,31 @@ pub fn download(
     idx: usize,
     job: Job,
     stop: Arc<AtomicBool>,
-    firefox: bool,
+    session: Session,
+    language: Language,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let r = save_audio(&job, &stop, firefox);
+        let r = save_audio(&job, &stop, &session, language);
         let _ = tx.send(Event::Job(idx, r.map_err(|e| e.to_string())));
     })
 }
-pub fn save_audio(job: &Job, stop: &AtomicBool, firefox: bool) -> Result<PathBuf> {
-    let (cmd, url) = downloader(&job.track.id, firefox, false)?;
-    save_with(job, stop, cmd, url)
+fn save_audio(
+    job: &Job,
+    stop: &AtomicBool,
+    session: &Session,
+    language: Language,
+) -> Result<PathBuf> {
+    let cookies = session.temporary_cookies(language)?;
+    let (cmd, url) = downloader(&job.track.id, session, cookies.as_ref(), false, language)?;
+    save_with(job, stop, cmd, url, language)
 }
-fn save_with(job: &Job, stop: &AtomicBool, mut cmd: Command, url: String) -> Result<PathBuf> {
+fn save_with(
+    job: &Job,
+    stop: &AtomicBool,
+    mut cmd: Command,
+    url: String,
+    language: Language,
+) -> Result<PathBuf> {
     fs::create_dir_all(&job.dir)?;
     let dir = fs::canonicalize(&job.dir)?;
     let temp = tempfile::tempdir_in(&dir)?;
@@ -355,7 +422,8 @@ fn save_with(job: &Job, stop: &AtomicBool, mut cmd: Command, url: String) -> Res
                 .stdout(Stdio::null())
                 .status()
                 .is_ok_and(|x| x.success()),
-            "Нужен ffmpeg"
+            "{}",
+            language.text("Нужен ffmpeg", "FFmpeg is required")
         );
         cmd.args(["-x", "--audio-format", &job.format]);
     }
@@ -366,7 +434,7 @@ fn save_with(job: &Job, stop: &AtomicBool, mut cmd: Command, url: String) -> Res
         .stdout(Stdio::null())
         .stderr(fs::File::create(&log)?)
         .spawn()
-        .context("Нужен yt-dlp")?;
+        .context(language.text("Нужен yt-dlp", "yt-dlp is required"))?;
     loop {
         if stop.load(Ordering::Relaxed) {
             unsafe {
@@ -376,7 +444,7 @@ fn save_with(job: &Job, stop: &AtomicBool, mut cmd: Command, url: String) -> Res
             bail!("Отменено")
         }
         if let Some(s) = child.try_wait()? {
-            ensure!(s.success(), "{}", last_error(&fs::read(log)?));
+            ensure!(s.success(), "{}", last_error(&fs::read(log)?, language));
             break;
         }
         thread::sleep(Duration::from_millis(60))
@@ -389,7 +457,10 @@ fn save_with(job: &Job, stop: &AtomicBool, mut cmd: Command, url: String) -> Res
                 && p.extension().is_some_and(|s| s != "part" && s != "ytdl")
                 && p.metadata().is_ok_and(|m| m.len() > 0)
         })
-        .context("Нет готового аудиофайла")?;
+        .context(language.text(
+            "Нет готового аудиофайла",
+            "No completed audio file was produced",
+        ))?;
     let path = dir.join(format!(
         "{}-{}.{}",
         job.track.id,
@@ -483,7 +554,7 @@ impl Mpv {
                                     "HTTP 410"
                                 },
                             );
-                        } else if let Some(kind) = failure_kind(message) {
+                        } else if let Some(kind) = failure_kind(message, Language::Russian) {
                             playback_log("mpv", kind);
                         }
                         continue;
@@ -585,7 +656,7 @@ pub fn writer(db: Store, tx: Sender<Event>) -> (Sender<WriteOp>, thread::JoinHan
                 Ok(())
             })();
             if let Err(e) = res {
-                let _ = tx.send(Event::Notice(format!("Ошибка сохранения: {e}")));
+                let _ = tx.send(Event::WriteError(e.to_string()));
             }
         }
     });
@@ -616,7 +687,8 @@ mod tests {
     #[test]
     fn stream_cache_respects_expiration_margin_and_session() {
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
-        let key = ("abcdefghijk".to_owned(), true);
+        let account = Session::CookieFile("/tmp/test-cookies.txt".into());
+        let key = ("abcdefghijk".to_owned(), account.clone(), Some(1));
         let mut cache = StreamCache::default();
         cache.insert(
             key.clone(),
@@ -627,7 +699,12 @@ mod tests {
             now,
         );
         assert!(cache.get(&key, now + Duration::from_secs(139)).is_some());
-        assert!(cache.get(&(key.0.clone(), false), now).is_none());
+        assert!(
+            cache
+                .get(&(key.0.clone(), Session::Firefox, None), now)
+                .is_none()
+        );
+        assert!(cache.get(&(key.0.clone(), account, Some(2)), now).is_none());
         assert!(cache.get(&key, now + Duration::from_secs(140)).is_none());
     }
 
@@ -667,7 +744,16 @@ mod tests {
             "printf partial > audio.part; exit 1",
             "printf partial > audio.part",
         ] {
-            assert!(save_with(&job, &running, fake(script), String::new()).is_err());
+            assert!(
+                save_with(
+                    &job,
+                    &running,
+                    fake(script),
+                    String::new(),
+                    Language::Russian
+                )
+                .is_err()
+            );
             assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         }
         let result = save_with(
@@ -675,6 +761,7 @@ mod tests {
             &running,
             fake("printf fixture > audio.opus"),
             String::new(),
+            Language::Russian,
         )?;
         assert_eq!(fs::read(&result)?, b"fixture");
         let (tx, rx) = mpsc::channel();
@@ -682,7 +769,15 @@ mod tests {
             serial: 12,
             entry_id: QueueEntryId::default(),
         };
-        resolve(tx, request, job.track, vec![result.clone()], true, false);
+        resolve(
+            tx,
+            request,
+            job.track,
+            vec![result.clone()],
+            Session::Firefox,
+            false,
+            Language::Russian,
+        );
         assert!(
             matches!(rx.recv()?,Event::Source(key,Ok(Source::File(path))) if key==request && path==result)
         );
@@ -700,6 +795,7 @@ mod tests {
                 &stop,
                 fake("echo partial > audio.part; sleep 30 & wait"),
                 String::new(),
+                Language::Russian,
             )
         });
         let deadline = Instant::now() + Duration::from_secs(2);

@@ -4,6 +4,7 @@ mod catalog;
 mod graphics;
 mod icons;
 mod model;
+mod session;
 mod ui;
 use anyhow::{Context, Result};
 use app::App;
@@ -52,7 +53,13 @@ fn restore() {
     let _ = terminal::disable_raw_mode();
 }
 fn main() -> Result<()> {
-    let db = Store::open(xdg("XDG_DATA_HOME", ".local/share")).context("Открытие медиатеки")?;
+    let cfg: Config = match fs::read(config_file()) {
+        Ok(b) => serde_json::from_slice(&b).context("Settings / Чтение настроек")?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let db = Store::open(xdg("XDG_DATA_HOME", ".local/share"), cfg.language)
+        .context(cfg.language.text("Открытие медиатеки", "Opening library"))?;
     let mut library = db.load()?;
     for j in &mut library.jobs {
         if j.status == "Готово"
@@ -69,11 +76,6 @@ fn main() -> Result<()> {
         }
     }
     db.save(&library)?;
-    let cfg: Config = match fs::read(config_file()) {
-        Ok(b) => serde_json::from_slice(&b).context("Чтение настроек")?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
-        Err(e) => return Err(e.into()),
-    };
     configure_proxy(&cfg.proxy);
     let (tx, rx) = mpsc::channel();
     let playback_serial = Arc::new(AtomicU64::new(0));

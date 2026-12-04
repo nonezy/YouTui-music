@@ -4,7 +4,6 @@ import os
 import random
 import re
 import sys
-from functools import partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -162,32 +161,93 @@ class SessionError(Exception):
     pass
 
 
-def firefox_api():
-    from yt_dlp.cookies import extract_cookies_from_browser
-    from ytmusicapi.helpers import get_authorization, initialize_headers, sapisid_from_cookie
+ORIGIN = "https://music.youtube.com"
+MUSIC_API = ORIGIN + "/youtubei/v1/"
 
-    origin = "https://music.youtube.com"
+
+def firefox_api(req):
+    from yt_dlp.cookies import extract_cookies_from_browser
+
     try:
         jar = extract_cookies_from_browser("firefox", container="none")
-        cookie = jar.get_cookie_header(origin + "/youtubei/v1/")
-    except (FileNotFoundError, PermissionError, OSError):
-        raise SessionError("Не удалось открыть профиль Firefox.") from None
+    except OSError:
+        raise SessionError(localized(req, "Не удалось открыть профиль Firefox.",
+                                     "Could not open the Firefox profile.")) from None
+    return authenticated_api(jar, req)
+
+
+def cookie_file_api(req):
+    from yt_dlp.cookies import YoutubeDLCookieJar
+
     try:
-        signature = sapisid_from_cookie(cookie or "")
-    except (KeyError, IndexError):
-        raise SessionError("Откройте YouTube Music в обычной вкладке Firefox и войдите в аккаунт.") from None
+        jar = YoutubeDLCookieJar(req["cookie_file"])
+        jar.load(ignore_discard=True)
+    except (OSError, ValueError):
+        raise SessionError(localized(req, "Не удалось прочитать файл cookies формата Netscape.",
+                                     "Could not read the Netscape cookie file.")) from None
+    return authenticated_api(jar, req)
+
+
+def authenticated_api(jar, req):
+    from http.cookies import CookieError, SimpleCookie
+    from ytmusicapi.helpers import get_authorization, initialize_headers
+
+    cookie = jar.get_cookie_header(MUSIC_API)
+    parsed = SimpleCookie()
+    try:
+        parsed.load(cookie or "")
+    except CookieError:
+        parsed.clear()
+    signature = parsed.get("__Secure-3PAPISID") or parsed.get("SAPISID")
+    if not signature or not signature.value:
+        if req.get("firefox"):
+            message = localized(req, "Откройте YouTube Music в обычной вкладке Firefox и войдите в аккаунт.",
+                                "Open YouTube Music in a regular Firefox tab and sign in.")
+        else:
+            message = localized(req, "В файле cookies нет действующей сессии YouTube Music.",
+                                "The cookie file has no active YouTube Music session.")
+        raise SessionError(message)
     headers = initialize_headers()
-    headers.update({"cookie": cookie, "authorization": get_authorization(signature + " " + origin),
-                    "x-origin": origin, "x-goog-authuser": "0"})
+    headers.update({"cookie": cookie, "authorization": get_authorization(signature.value + " " + ORIGIN),
+                    "x-origin": ORIGIN, "x-goog-authuser": "0"})
     # All catalog calls are reads, including YouTube Music's POST endpoints.
     session = requests.Session()
-    session.request = partial(session.request, timeout=(4, 6))
+    send = session.request
+
+    def request(method, url, **kwargs):
+        kwargs.setdefault("timeout", (4, 6))
+        if kwargs.get("headers") is not None:
+            scoped_headers = requests.structures.CaseInsensitiveDict(kwargs["headers"])
+            scoped_headers.pop("cookie", None)
+            address = urlparse(url)
+            if address.scheme == "https" and address.netloc == "music.youtube.com":
+                scoped_cookie = jar.get_cookie_header(url)
+                if scoped_cookie:
+                    scoped_headers["cookie"] = scoped_cookie
+            else:
+                scoped_headers.pop("authorization", None)
+            kwargs["headers"] = scoped_headers
+        return send(method, url, **kwargs)
+
+    session.request = request
     retry = Retry(total=1, allowed_methods={"GET", "POST"},
                   status_forcelist=(502, 503, 504), respect_retry_after_header=False,
                   raise_on_status=False)
-    session.mount(origin + "/", HTTPAdapter(max_retries=retry))
+    session.mount(ORIGIN + "/", HTTPAdapter(max_retries=retry))
     session.hooks["response"].append(lambda response, **_: response.raise_for_status())
-    return YTMusic(auth=dict(headers), language="en", requests_session=session)
+    if "__Secure-3PAPISID" in parsed:
+        return YTMusic(auth=dict(headers), language="en", requests_session=session)
+
+    # ytmusicapi 1.12.4 reads only __Secure-3PAPISID at construction time.
+    # The catalog runs one request per process. Let it sign with the available
+    # SAPISID without fabricating a cookie or changing the outgoing header.
+    from ytmusicapi import ytmusic
+    select_signature = ytmusic.sapisid_from_cookie
+    try:
+        ytmusic.sapisid_from_cookie = lambda _: signature.value
+        return YTMusic(auth=dict(headers), language="en", requests_session=session)
+    finally:
+        ytmusic.sapisid_from_cookie = select_signature
 
 
 def home_shelves(api):
@@ -228,45 +288,59 @@ def home_shelves(api):
                      or entry["title"].casefold() in {"discover mix", "replay mix", "my supermix"})
         if not source or title.casefold() in {"listen again", "mixed for you", "your daily discover"}:
             continue
+        recommendation = {"title": title, "items": unique_entries(source)}
         if "similar to" in strapline.casefold():
-            title = f"Похоже на {title}"
+            recommendation["title"] = f"Похоже на {title}"
+            recommendation["title_en"] = f"Similar to {title}"
         else:
             suggested_playlists.extend(entry for entry in playlists if not entry["id"].removeprefix("VL").startswith("RDTMAK"))
-        recommendations.append({"title": title, "items": unique_entries(source)})
+        recommendations.append(recommendation)
     mixes = unique_entries(mixes)
     mixes.sort(key=lambda entry: {"discover mix": 0, "replay mix": 1}.get(entry["title"].casefold(), 2))
     suggested_playlists = unique_entries(suggested_playlists)
     similar = [shelf for shelf in recommendations if shelf["title"].startswith("Похоже на ")]
     other = [shelf for shelf in recommendations if not shelf["title"].startswith("Похоже на ")]
-    random_shelf = [{"title": "Случайные подборки", "items": random.sample(
+    random_shelf = [{"title": "Случайные подборки", "title_en": "Random playlists", "items": random.sample(
         suggested_playlists, min(12, len(suggested_playlists)))}] if suggested_playlists else []
-    return [{"title": "Недавние и Liked Music", "items": unique_entries(recent)},
-            {"title": "Миксы YouTube Music", "items": mixes}, *similar, *random_shelf, *other]
+    return [{"title": "Недавние и Liked Music", "title_en": "Recent and Liked Music", "items": unique_entries(recent)},
+            {"title": "Миксы YouTube Music", "title_en": "YouTube Music mixes", "items": mixes},
+            *similar, *random_shelf, *other]
 
 
 def unique_entries(entries):
     return list({(entry["kind"], entry["id"].removeprefix("VL")): entry for entry in reversed(entries)}.values())[::-1]
 
 
+def localized(req, russian, english):
+    return english if req.get("lang") == "en" else russian
+
+
 def dispatch(req):
     op, key = req["op"], req["key"]
     if op == "cover":
         return artwork(key, req["filter"])
-    api = firefox_api() if req.get("firefox") else YTMusic(language="en")
+    if req.get("cookie_file"):
+        api = cookie_file_api(req)
+    elif req.get("firefox"):
+        api = firefox_api(req)
+    else:
+        api = YTMusic(language="en")
     if op == "login":
         try:
             return [api.get_account_info()["accountName"]]
         except (KeyError, IndexError):
-            raise SessionError("YouTube Music не вернул активный аккаунт Firefox.") from None
+            raise SessionError(localized(req, "YouTube Music не вернул активный аккаунт.",
+                                         "YouTube Music did not return an active account.")) from None
     if op == "search" and ("://" in key or key.startswith("music.youtube.com/")):
         u = urlparse(key if "://" in key else "https://" + key)
         if u.hostname != "music.youtube.com":
-            raise SessionError("Поддерживаются ссылки music.youtube.com")
+            raise SessionError(localized(req, "Поддерживаются ссылки music.youtube.com",
+                                         "Only music.youtube.com links are supported."))
         params = parse_qs(u.query)
         if "v" in params:
             v = params["v"][0]
             if not re.fullmatch(r"[\w-]{11}", v, re.ASCII):
-                raise ValueError("Некорректный ID записи")
+                raise SessionError(localized(req, "Некорректный ID записи", "Invalid track ID."))
             d = api.get_song(v)["videoDetails"]
             return [item(dict(videoId=v, title=d["title"], artists=[dict(name=d["author"], id=d.get("channelId"))],
                               lengthSeconds=d.get("lengthSeconds"), thumbnails=d.get("thumbnail", {}).get("thumbnails")), "song")]
@@ -289,50 +363,60 @@ def dispatch(req):
         if key.startswith("OLAK"):
             key = api.get_album_browse_id(key)
         if not key or not key.startswith("MPRE"):
-            raise SessionError("YouTube Music не предоставил ссылку на альбом.")
+            raise SessionError(localized(req, "YouTube Music не предоставил ссылку на альбом.",
+                                         "YouTube Music did not provide an album link."))
         data = api.get_album(key)
     else:
         data = api.get_playlist(key.removeprefix("VL"), limit=None)
     return [item(r, "song", data) for r in data["tracks"]]
 
 
-def firefox_error(exc):
+def catalog_error(req, exc):
+    authenticated = req.get("firefox") or req.get("cookie_file")
     if isinstance(exc, requests.exceptions.ProxyError):
-        return "Не удалось подключиться к YouTube Music через прокси."
+        return localized(req, "Не удалось подключиться к YouTube Music через прокси.",
+                         "Could not connect to YouTube Music through the proxy.")
     if isinstance(exc, requests.exceptions.Timeout):
-        return "YouTube Music не ответил вовремя. Повторите запрос."
+        return localized(req, "YouTube Music не ответил вовремя. Повторите запрос.",
+                         "YouTube Music timed out. Try again.")
     if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
         status = exc.response.status_code
-        if status in (401, 403):
-            return f"YouTube Music отклонил запрос с сессией Firefox (HTTP {status})."
+        if status in (401, 403) and authenticated:
+            return localized(req, f"YouTube Music отклонил авторизацию (HTTP {status}).",
+                             f"YouTube Music rejected authentication (HTTP {status}).")
         if status == 407:
-            return "Прокси требует авторизацию (HTTP 407)."
-        return f"YouTube Music вернул HTTP {status}."
+            return localized(req, "Прокси требует авторизацию (HTTP 407).",
+                             "The proxy requires authentication (HTTP 407).")
+        return localized(req, f"YouTube Music вернул HTTP {status}.", f"YouTube Music returned HTTP {status}.")
     if isinstance(exc, requests.exceptions.ConnectionError):
-        return "Не удалось установить соединение с YouTube Music."
+        return localized(req, "Не удалось установить соединение с YouTube Music.",
+                         "Could not connect to YouTube Music.")
     if isinstance(exc, YTMusicUserError):
-        return "YouTube Music отклонил параметры запроса каталога."
+        if authenticated:
+            return localized(req, "YouTube Music отклонил запрос каталога. Проверьте сессию.",
+                             "YouTube Music rejected the catalog request. Check the session.")
+        return localized(req, "YouTube Music отклонил запрос каталога.",
+                         "YouTube Music rejected the catalog request.")
     if isinstance(exc, (json.JSONDecodeError, KeyError, TypeError, IndexError)):
-        return "YouTube Music вернул неожиданный ответ."
-    return f"Ошибка каталога с сессией Firefox ({type(exc).__name__})."
+        return localized(req, "YouTube Music вернул неожиданный ответ.",
+                         "YouTube Music returned an unexpected response.")
+    return localized(req, "Не удалось выполнить запрос каталога.", "The catalog request failed.")
 
 
 def main():
     req = {}
     try:
-        req = json.load(sys.stdin)
-        if req["v"] != 1:
-            raise ValueError("Версия протокола")
+        document = json.load(sys.stdin)
+        if isinstance(document, dict):
+            req = document
+        if req.get("v") != 1:
+            raise SessionError(localized(req, "Неподдерживаемая версия каталога.",
+                                        "Unsupported catalog protocol version."))
         result = dispatch(req)
         rows = result if req["op"] == "cover" else [entry for entry in result if entry]
         print(json.dumps(dict(v=1, rows=rows), separators=(",", ":")))
     except Exception as exc:
-        if isinstance(exc, SessionError):
-            message = str(exc)
-        elif req.get("firefox"):
-            message = firefox_error(exc)
-        else:
-            message = f"{type(exc).__name__}: {str(exc)[:260]}"
+        message = str(exc) if isinstance(exc, SessionError) else catalog_error(req, exc)
         print(json.dumps(dict(v=1, error=message)))
 
 

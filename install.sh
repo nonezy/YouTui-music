@@ -10,15 +10,184 @@ cleanup() {
     [ -z "$work_dir" ] || rm -rf -- "$work_dir"
     [ -z "$launcher_stage" ] || rm -rf -- "$launcher_stage"
     [ -z "$desktop_stage" ] || rm -f -- "$desktop_stage"
+    [ -z "$deno_stage" ] || rm -f -- "$deno_stage"
     if [ "$keep_release" = 0 ] && [ -n "$release_dir" ]; then
         rm -rf -- "$release_dir"
     fi
 }
 
-install_player() {
-    for dependency in curl tar cargo cc python3 mpv timeout; do
-        command -v "$dependency" >/dev/null 2>&1 || fail "Установите $dependency и повторите запуск."
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+compiler_ready() {
+    printf '#include <sys/types.h>\nint main(void) { return 0; }\n' |
+        cc -x c - -o /dev/null >/dev/null 2>&1
+}
+
+find_python() {
+    for python_candidate in python3 /usr/bin/python3; do
+        if "$python_candidate" -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
+            command -v "$python_candidate"
+            return
+        fi
     done
+    return 1
+}
+
+version_at_least() {
+    version_number=${1%% *}
+    version_major=${version_number%%.*}
+    version_minor=${version_number#*.}
+    version_minor=${version_minor%%.*}
+    case "$version_major" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    case "$version_minor" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$version_major" -gt "$2" ] ||
+        { [ "$version_major" -eq "$2" ] && [ "$version_minor" -ge "$3" ]; }
+}
+
+rust_ready() {
+    rust_version=$(rustc --version 2>/dev/null) || return 1
+    version_at_least "${rust_version#rustc }" 1 89 || return 1
+    cargo_version=$(cargo --version 2>/dev/null) || return 1
+    version_at_least "${cargo_version#cargo }" 1 89
+}
+
+deno_ready() {
+    deno_version=$("$1" --version 2>/dev/null) || return 1
+    version_at_least "${deno_version#deno }" 2 3
+}
+
+as_root() {
+    # Keep package commands from reading the installer script sent to sh.
+    # sudo reads passwords from the controlling terminal.
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@" </dev/null
+    else
+        have sudo || fail 'Для установки системных зависимостей нужен sudo.'
+        sudo "$@" </dev/null
+    fi
+}
+
+install_system_dependencies() {
+    package_manager=
+    if have pacman; then
+        package_manager=pacman
+    elif have apt-get; then
+        package_manager=apt
+    elif have dnf; then
+        package_manager=dnf
+    fi
+
+    set --
+    have curl || set -- "$@" curl
+    have tar || set -- "$@" tar
+    have gzip || set -- "$@" gzip
+    have mpv || set -- "$@" mpv
+    for utility in timeout mktemp install readlink; do
+        if ! have "$utility"; then
+            set -- "$@" coreutils
+            break
+        fi
+    done
+    if ! have ffmpeg; then
+        if [ "$package_manager" = dnf ]; then
+            set -- "$@" ffmpeg-free
+        else
+            set -- "$@" ffmpeg
+        fi
+    fi
+    if ! compiler_ready; then
+        case "$package_manager" in
+            apt) set -- "$@" build-essential ;;
+            dnf) set -- "$@" gcc glibc-devel ;;
+            *) set -- "$@" gcc ;;
+        esac
+    fi
+    if ! find_python >/dev/null; then
+        case "$package_manager" in
+            pacman) set -- "$@" python ;;
+            apt) set -- "$@" python3 python3-venv ;;
+            *) set -- "$@" python3 python3-pip ;;
+        esac
+    fi
+    if [ "$package_manager" = pacman ] && ! deno_ready deno && ! deno_ready "$managed_deno"; then
+        set -- "$@" deno
+    fi
+
+    [ "$#" -gt 0 ] || return 0
+    printf 'Устанавливаем системные зависимости: %s\n' "$*"
+    case "$package_manager" in
+        pacman) as_root pacman -S --needed --noconfirm "$@" ;;
+        apt)
+            as_root apt-get update
+            as_root apt-get install -y --no-install-recommends "$@"
+            ;;
+        dnf) as_root dnf install -y "$@" ;;
+        *) fail 'Автоматическая установка системных пакетов поддерживает Pacman, APT и DNF.' ;;
+    esac
+}
+
+prepare_rust() {
+    rust_ready && return 0
+    CARGO_HOME=$tools_dir/cargo
+    RUSTUP_HOME=$tools_dir/rustup
+    RUSTUP_TOOLCHAIN=stable
+    PATH="$CARGO_HOME/bin:$PATH"
+    export CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN PATH
+    rust_ready && return 0
+
+    printf '%s\n' 'Устанавливаем Rust через Rustup в каталог YouTui-music…'
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --output "$work_dir/rustup-init.sh" https://sh.rustup.rs
+    sh "$work_dir/rustup-init.sh" -y --profile minimal --default-toolchain stable --no-modify-path </dev/null
+    rust_ready || fail 'Для сборки нужны Rust 1.89 или новее и Cargo.'
+}
+
+prepare_deno() {
+    deno_ready deno && return 0
+    if ! deno_ready "$managed_deno"; then
+        case $(uname -m) in
+            x86_64) deno_target=x86_64-unknown-linux-gnu ;;
+            aarch64) deno_target=aarch64-unknown-linux-gnu ;;
+            *) fail 'На этой архитектуре установите Deno 2.3 или новее из системного репозитория.' ;;
+        esac
+        printf '%s\n' 'Устанавливаем Deno в каталог YouTui-music…'
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --output "$work_dir/deno.zip" \
+            "https://github.com/denoland/deno/releases/latest/download/deno-$deno_target.zip"
+        "$python" - "$work_dir/deno.zip" "$work_dir/deno" <<'DENO'
+import shutil
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive, archive.open("deno") as binary:
+    with open(sys.argv[2], "wb") as target:
+        shutil.copyfileobj(binary, target)
+DENO
+        mkdir -p "$tools_dir"
+        deno_stage=$(mktemp "$tools_dir/.deno.XXXXXXXX")
+        install -m 755 "$work_dir/deno" "$deno_stage"
+        deno_ready "$deno_stage" || fail 'Для работы с YouTube нужен Deno 2.3 или новее.'
+        mv -fT "$deno_stage" "$managed_deno"
+    fi
+    ln -s "$managed_deno" "$release_dir/venv/bin/deno"
+}
+
+install_player() {
+    source_ref=refs/heads/main
+    case ${YOUTUI_REF:-main} in
+        main) ;;
+        *[!v.0-9]*) fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.' ;;
+        v[0-9]*)
+            printf '%s\n' "$YOUTUI_REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
+                fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.'
+            source_ref=refs/tags/$YOUTUI_REF
+            ;;
+        *) fail 'YOUTUI_REF должен быть main или тегом в формате v1.2.3.' ;;
+    esac
 
     case ${HOME:-} in
         /*) ;;
@@ -32,6 +201,8 @@ install_player() {
     bin_dir=$HOME/.local/bin
     apps_dir=$data_dir/applications
     releases_dir=$data_dir/youtui-music/releases
+    tools_dir=$data_dir/youtui-music/tools
+    managed_deno=$tools_dir/deno
     launcher=$bin_dir/Youtui-music
     desktop_entry=$apps_dir/youtui-music.desktop
 
@@ -55,13 +226,22 @@ install_player() {
     release_dir=
     launcher_stage=
     desktop_stage=
+    deno_stage=
     keep_release=0
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
 
+    install_system_dependencies
+    for dependency in curl tar gzip mpv ffmpeg timeout mktemp install readlink; do
+        have "$dependency" || fail "Не удалось установить $dependency."
+    done
+    compiler_ready || fail 'Не удалось подготовить компилятор C и системные заголовки.'
+    python=$(find_python) || fail 'Нужен Python 3.10 или новее с модулями venv и ensurepip.'
+
     mkdir -p "$bin_dir" "$apps_dir" "$releases_dir"
     work_dir=$(mktemp -d)
     work_dir=$(CDPATH= cd -P "$work_dir" && pwd -P)
+    prepare_rust
     release_dir=$(mktemp -d "$releases_dir/install.XXXXXXXX")
     source_dir=$work_dir/source
     archive=$work_dir/source.tar.gz
@@ -69,11 +249,12 @@ install_player() {
 
     printf '%s\n' 'Загружаем исходники YouTui-music…'
     curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --output "$archive" \
-        https://codeload.github.com/nonezy/YouTui-music/tar.gz/refs/heads/main
+        "https://codeload.github.com/nonezy/YouTui-music/tar.gz/$source_ref"
     tar -xzf "$archive" --strip-components=1 -C "$source_dir"
 
     printf '%s\n' 'Создаём окружение Python…'
-    python3 -m venv "$release_dir/venv" || fail 'Установите поддержку venv для Python 3 и повторите запуск.'
+    "$python" -m venv "$release_dir/venv"
+    prepare_deno
     "$release_dir/venv/bin/python" -m pip --disable-pip-version-check install -r "$source_dir/requirements.txt"
 
     printf '%s\n' 'Собираем плеер…'
@@ -95,7 +276,7 @@ LAUNCHER
     launcher_stage=$(mktemp -d "$bin_dir/.youtui-launch.XXXXXXXX")
     desktop_stage=$(mktemp "$apps_dir/.youtui-desktop.XXXXXXXX")
     ln -s "$release_dir/launch" "$launcher_stage/Youtui-music"
-    python3 - "$launcher" >"$desktop_stage" <<'DESKTOP'
+    "$python" - "$launcher" >"$desktop_stage" <<'DESKTOP'
 import sys
 
 launcher = sys.argv[1]
@@ -109,7 +290,8 @@ quoted = quoted.replace("\\", "\\\\")
 print("[Desktop Entry]")
 print("Type=Application")
 print("Name=YouTui-music")
-print("Comment=Терминальный плеер YouTube Music")
+print("Comment=Terminal player for YouTube Music")
+print("Comment[ru]=Терминальный плеер YouTube Music")
 print(f'Exec="{quoted}"')
 print("Icon=multimedia-player")
 print("Terminal=true")

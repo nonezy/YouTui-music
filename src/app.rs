@@ -2,6 +2,7 @@ use crate::{
     backend::{self, Event, WriteOp},
     catalog::{self, BrowseTarget, CatalogItem, CatalogResponse, HomeShelf, SearchFilter, Target},
     model::*,
+    session::Session,
 };
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -75,6 +76,7 @@ pub struct Page {
 pub enum Dialog {
     Help,
     Settings,
+    Account(usize),
     Proxy(ProxyEditor),
     AudioDevices(Vec<AudioDevice>, usize),
     Text(TextInput, String),
@@ -95,10 +97,10 @@ pub enum ProxyField {
 }
 
 impl ProxyField {
-    fn label(self) -> &'static str {
+    fn label(self, language: Language) -> &'static str {
         match self {
-            Self::Ip => "IP-адрес прокси",
-            Self::Port => "Порт прокси",
+            Self::Ip => language.text("IP-адрес прокси", "Proxy IP address"),
+            Self::Port => language.text("Порт прокси", "Proxy port"),
         }
     }
 
@@ -109,17 +111,29 @@ impl ProxyField {
         }
     }
 
-    fn apply(self, config: &mut ProxyConfig, value: &str) -> Result<(), &'static str> {
+    fn apply(
+        self,
+        config: &mut ProxyConfig,
+        value: &str,
+        language: Language,
+    ) -> Result<(), &'static str> {
         match self {
             Self::Ip => {
                 let ip = value
                     .strip_prefix('[')
                     .and_then(|v| v.strip_suffix(']'))
                     .unwrap_or(value);
-                config.ip = ip.parse().map_err(|_| "Введите IP-адрес IPv4 или IPv6")?;
+                config.ip = ip.parse().map_err(|_| {
+                    language.text(
+                        "Введите IP-адрес IPv4 или IPv6",
+                        "Enter an IPv4 or IPv6 address",
+                    )
+                })?;
             }
             Self::Port => {
-                config.port = value.parse().map_err(|_| "Введите порт от 1 до 65535")?;
+                config.port = value.parse().map_err(|_| {
+                    language.text("Введите порт от 1 до 65535", "Enter a port from 1 to 65535")
+                })?;
             }
         }
         Ok(())
@@ -137,16 +151,18 @@ pub enum TextInput {
     DownloadDirectory,
     NewPlaylist,
     RenamePlaylist { original: String },
+    CookieFile,
     Proxy(ProxyEditor, ProxyField),
 }
 impl TextInput {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, language: Language) -> &'static str {
         match self {
-            Self::Search => "Поиск",
-            Self::DownloadDirectory => "Папка загрузок",
-            Self::NewPlaylist => "Новый плейлист",
-            Self::RenamePlaylist { .. } => "Переименовать",
-            Self::Proxy(_, field) => field.label(),
+            Self::Search => language.text("Поиск", "Search"),
+            Self::DownloadDirectory => language.text("Папка загрузок", "Download folder"),
+            Self::NewPlaylist => language.text("Новый плейлист", "New playlist"),
+            Self::RenamePlaylist { .. } => language.text("Переименовать", "Rename"),
+            Self::CookieFile => language.text("Файл cookies", "Cookie file"),
+            Self::Proxy(_, field) => field.label(language),
         }
     }
 }
@@ -170,7 +186,7 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub dialog_hits: Vec<(DialogAction, Rect)>,
     pub setting: usize,
-    pub logging_in: bool,
+    login_req: Option<u64>,
     home: Vec<HomeShelf>,
     pub home_active: Option<usize>,
     account_playlists: Vec<CatalogItem>,
@@ -205,14 +221,20 @@ pub struct App {
     playback_serial: Arc<AtomicU64>,
     pub pending: bool,
     entry: Option<i64>,
-    stream_firefox: Option<bool>,
-    request_firefox: bool,
+    stream_session: Option<Session>,
+    request_session: Session,
     resume: Option<(f64, bool)>,
     past: Vec<QueueEntry>,
     pub quit: bool,
 }
-pub const FILTERS: [&str; 4] = ["Треки", "Альбомы", "Артисты", "Плейлисты"];
+pub const FILTERS: [(&str, &str); 4] = [
+    ("Треки", "Tracks"),
+    ("Альбомы", "Albums"),
+    ("Артисты", "Artists"),
+    ("Плейлисты", "Playlists"),
+];
 const PROXY_SETTING: usize = 6;
+const LANGUAGE_SETTING: usize = 7;
 const PROXY_SAVE_ROW: usize = 4;
 impl App {
     pub fn new(
@@ -224,6 +246,7 @@ impl App {
         playback_serial: Arc<AtomicU64>,
     ) -> Self {
         let catalog = catalog::Client::spawn(tx.clone());
+        let language = cfg.language;
         Self {
             lib,
             cfg,
@@ -242,7 +265,7 @@ impl App {
             dialog: None,
             dialog_hits: vec![],
             setting: 0,
-            logging_in: false,
+            login_req: None,
             home: vec![],
             home_active: Some(0),
             account_playlists: vec![],
@@ -251,7 +274,9 @@ impl App {
             results: vec![],
             query: String::new(),
             filter: 0,
-            search_state: "Введите запрос клавишей /".into(),
+            search_state: language
+                .text("Введите запрос клавишей /", "Press / to search")
+                .into(),
             home_state: String::new(),
             notice: String::new(),
             paused: false,
@@ -274,8 +299,8 @@ impl App {
             playback_serial,
             pending: false,
             entry: None,
-            stream_firefox: None,
-            request_firefox: false,
+            stream_session: None,
+            request_session: Session::Guest,
             resume: None,
             past: vec![],
             quit: false,
@@ -284,6 +309,18 @@ impl App {
     fn id(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    pub fn t(&self, ru: &'static str, en: &'static str) -> &'static str {
+        self.cfg.language.text(ru, en)
+    }
+
+    pub fn item_title<'a>(&self, item: &'a Item) -> &'a str {
+        match item.kind.as_str() {
+            "likes" => self.t("Понравившиеся", "Liked Music"),
+            "history" => self.t("История", "History"),
+            _ => &item.title,
+        }
     }
     pub fn save(&self) {
         let _ = self
@@ -295,7 +332,8 @@ impl App {
     }
     fn request(&mut self, target: Target) -> u64 {
         let id = self.id();
-        self.catalog.request(id, target, self.cfg.firefox);
+        self.catalog
+            .request(id, target, self.cfg.session(), self.cfg.language);
         id
     }
     fn set_volume(&mut self, value: u8) {
@@ -309,13 +347,19 @@ impl App {
     }
 
     pub fn refresh_account_playlists(&mut self) {
-        if self.cfg.firefox {
-            self.library_state = "Загружаем плейлисты аккаунта…".into();
+        if self.cfg.authenticated() {
+            self.library_state = self
+                .t(
+                    "Загружаем плейлисты аккаунта…",
+                    "Loading account playlists…",
+                )
+                .into();
             self.library_req = self.request(Target::Library);
         }
     }
-    fn account_changed(&mut self, enabled: bool) {
-        self.cfg.firefox = enabled;
+    fn account_changed(&mut self, session: Session) {
+        self.login_req = None;
+        self.cfg.set_session(session);
         self.config();
         self.pages.clear();
         self.library_req = 0;
@@ -329,25 +373,72 @@ impl App {
             self.search();
         }
     }
+
+    pub fn logging_in(&self) -> bool {
+        self.login_req.is_some()
+    }
+
+    fn begin_login(&mut self, session: Session) {
+        let id = self.id();
+        self.login_req = Some(id);
+        self.notice = self
+            .t(
+                "Проверяем аккаунт YouTube Music…",
+                "Checking the YouTube Music account…",
+            )
+            .into();
+        self.catalog.login(id, session, self.cfg.language);
+    }
     pub fn load_home(&mut self) {
-        self.home_state = "Загрузка подборок…".into();
+        self.home_state = self
+            .t("Загрузка подборок…", "Loading recommendations…")
+            .into();
         self.home_req = self.request(Target::Home);
     }
     fn search(&mut self) {
         self.pages.clear();
         self.results.clear();
         self.pos[1] = 0;
-        self.search_state = "Поиск…".into();
+        self.request_search();
+    }
+
+    fn request_search(&mut self) {
+        self.search_state = self.t("Поиск…", "Searching…").into();
         self.search_req = self.request(Target::Search {
             query: self.query.clone(),
             filter: SearchFilter::ALL[self.filter],
         });
     }
+
+    fn toggle_language(&mut self) {
+        self.cfg.language = self.cfg.language.toggled();
+        self.config();
+        if !self.home_state.is_empty() {
+            self.load_home();
+        }
+        if !self.library_state.is_empty() {
+            self.refresh_account_playlists();
+        }
+        if self.query.is_empty() {
+            self.search_state = self
+                .t("Введите запрос клавишей /", "Press / to search")
+                .into();
+        } else if !self.search_state.is_empty() {
+            self.request_search();
+        }
+        self.notice = self.t("Выбран русский язык", "English selected").into();
+    }
     pub fn home_titles(&self) -> Vec<&str> {
         if self.home.is_empty() {
-            vec!["Недавние и Liked Music", "Миксы YouTube Music"]
+            vec![
+                self.t("Недавние и Liked Music", "Recent and Liked Music"),
+                self.t("Миксы YouTube Music", "YouTube Music mixes"),
+            ]
         } else {
-            self.home.iter().map(|shelf| shelf.title.as_str()).collect()
+            self.home
+                .iter()
+                .map(|shelf| shelf.title_in(self.cfg.language))
+                .collect()
         }
     }
 
@@ -357,7 +448,7 @@ impl App {
         };
         let mut items = Vec::new();
         if index == 0 {
-            if self.cfg.firefox {
+            if self.cfg.authenticated() {
                 items.push(
                     self.account_playlists
                         .iter()
@@ -415,8 +506,8 @@ impl App {
                 .collect(),
             1 => self.results.iter().map(CatalogItem::view).collect(),
             2 => [
-                Item::group("likes", "", "Понравившиеся"),
-                Item::group("history", "", "История"),
+                Item::group("likes", "", self.t("Понравившиеся", "Liked Music")),
+                Item::group("history", "", self.t("История", "History")),
             ]
             .into_iter()
             .chain(self.lib.lists.keys().map(|n| Item::group("local", n, n)))
@@ -450,6 +541,7 @@ impl App {
                 self.dialog,
                 Some(
                     Dialog::Settings
+                        | Dialog::Account(..)
                         | Dialog::Proxy(..)
                         | Dialog::AudioDevices(..)
                         | Dialog::Choose(..)
@@ -548,7 +640,7 @@ impl App {
         let t = entry.track;
         self.pending = true;
         self.entry = None;
-        self.stream_firefox = None;
+        self.stream_session = None;
         self.resume = None;
         self.playing = false;
         self.position = 0.;
@@ -572,15 +664,16 @@ impl App {
         }
         self.lib.current = Some(t.clone());
         self.command(json!(["stop"]));
-        self.notice = "Открытие трека…".into();
-        self.request_firefox = self.cfg.firefox;
+        self.notice = self.t("Открытие трека…", "Opening track…").into();
+        self.request_session = self.cfg.session();
         backend::resolve(
             self.tx.clone(),
             request,
             t,
             paths,
-            self.request_firefox,
+            self.request_session.clone(),
             false,
+            self.cfg.language,
         );
         self.save();
     }
@@ -593,7 +686,7 @@ impl App {
             self.play_entry(entry, true);
             self.select(self.index());
         } else {
-            self.notice = "Очередь пуста".into()
+            self.notice = self.t("Очередь пуста", "Queue is empty").into()
         }
     }
     fn prev(&mut self) {
@@ -629,12 +722,24 @@ impl App {
         if let Some((_, item, target)) = mix {
             self.open(item, Some(target));
         } else {
-            self.notice = if !self.cfg.firefox {
-                "Войдите в YouTube Music для Discover Mix и Replay Mix.".into()
+            self.notice = if !self.cfg.authenticated() {
+                self.t(
+                    "Войдите в YouTube Music для Discover Mix и Replay Mix.",
+                    "Sign in to YouTube Music for Discover Mix and Replay Mix.",
+                )
+                .into()
             } else if self.home.is_empty() {
-                "Миксы ещё не загружены · r обновить главную".into()
+                self.t(
+                    "Миксы ещё не загружены · r обновить главную",
+                    "Mixes haven't loaded yet. Press r to refresh Home.",
+                )
+                .into()
             } else {
-                "YouTube Music не вернул Discover Mix или Replay Mix.".into()
+                self.t(
+                    "YouTube Music не вернул Discover Mix или Replay Mix.",
+                    "YouTube Music did not return Discover Mix or Replay Mix.",
+                )
+                .into()
             };
         }
     }
@@ -662,7 +767,7 @@ impl App {
                 j.error.clear();
                 j.dir = self.cfg.dir.clone();
             } else {
-                self.notice = j.status.clone();
+                self.notice = self.cfg.language.job_status(&j.status).into();
                 return;
             }
         } else {
@@ -689,7 +794,8 @@ impl App {
                 i,
                 self.lib.jobs[i].clone(),
                 stop.clone(),
-                self.cfg.firefox,
+                self.cfg.session(),
+                self.cfg.language,
             );
             self.worker = Some((i, stop, h));
             self.save();
@@ -851,7 +957,9 @@ impl App {
             }
             _ => {
                 let Some(t) = self.action_track() else {
-                    self.notice = "Сначала выберите трек".into();
+                    self.notice = self
+                        .t("Сначала выберите трек", "Select a track first")
+                        .into();
                     return;
                 };
                 match c {
@@ -926,12 +1034,12 @@ impl App {
                     self.save();
                 }
             }
-            Event::Login(result) => {
-                self.logging_in = false;
+            Event::Login(id, session, result) if self.login_req == Some(id) => {
+                self.login_req = None;
                 match result {
                     Ok(name) => {
-                        self.account_changed(true);
-                        self.notice = format!("Вход выполнен · {name}");
+                        self.account_changed(session);
+                        self.notice = format!("{} · {name}", self.t("Вход выполнен", "Signed in"));
                     }
                     Err(error) => self.notice = error,
                 }
@@ -941,8 +1049,23 @@ impl App {
                     self.dialog = Some(Dialog::Deps(s))
                 }
             }
-            Event::Notice(s) => self.notice = s,
+            Event::WriteError(error) => {
+                self.notice = format!(
+                    "{} · {error}",
+                    self.t("Ошибка сохранения", "Could not save")
+                );
+            }
             Event::PlayerError(serial, error) => {
+                let error = match error.as_str() {
+                    "Нужен mpv" => self.t("Нужен mpv", "mpv is required").to_owned(),
+                    "mpv: ошибка открытия IPC" => self
+                        .t(
+                            "mpv: ошибка открытия IPC",
+                            "mpv could not open its IPC socket",
+                        )
+                        .to_owned(),
+                    _ => error,
+                };
                 if serial == Some(backend::AUDIO_DEVICES_REQUEST) {
                     if matches!(self.dialog, Some(Dialog::AudioDevices(..))) {
                         self.dialog = Some(Dialog::Deps(error));
@@ -1001,7 +1124,7 @@ impl App {
                         let cmd = match source {
                             backend::Source::File(p) => json!(["loadfile", p, "replace"]),
                             backend::Source::Stream { url, agent } => {
-                                self.stream_firefox = Some(self.request_firefox);
+                                self.stream_session = Some(self.request_session.clone());
                                 let mut options = json!({"user-agent":agent});
                                 if let Some((position, _)) = self.resume
                                     && position > 0.0
@@ -1025,7 +1148,7 @@ impl App {
                     }
                     Err(e) => {
                         self.pending = false;
-                        self.notice = format!("Воспроизведение: {e}")
+                        self.notice = format!("{} · {e}", self.t("Воспроизведение", "Playback"))
                     }
                 }
             }
@@ -1039,7 +1162,13 @@ impl App {
                             .position(|device| device.name == self.cfg.audio_device)
                             .unwrap_or(0);
                         self.dialog = if devices.is_empty() {
-                            Some(Dialog::Deps("mpv не вернул список аудиоустройств.".into()))
+                            Some(Dialog::Deps(
+                                self.t(
+                                    "mpv не вернул список аудиоустройств.",
+                                    "mpv did not return any audio devices.",
+                                )
+                                .into(),
+                            ))
                         } else {
                             Some(Dialog::AudioDevices(devices, index))
                         };
@@ -1106,27 +1235,37 @@ impl App {
                             self.next()
                         } else if v["reason"] == "error" {
                             if let Some(status @ (403 | 410)) = v["stream_http_rejection"].as_u64()
-                                && let Some(firefox) = self.stream_firefox
+                                && let Some(session) = self.stream_session.clone()
                                 && let Some(current) = self.current_entry()
                             {
                                 if self.resume.is_none() {
                                     self.resume = Some((self.position, self.paused));
-                                    self.request_firefox = firefox;
+                                    self.request_session = session.clone();
                                     let request = self.begin_playback_request(current.entry_id);
                                     self.pending = true;
-                                    self.notice = "Обновление ссылки на аудиопоток…".into();
+                                    self.notice = self
+                                        .t(
+                                            "Обновление ссылки на аудиопоток…",
+                                            "Refreshing the audio stream URL…",
+                                        )
+                                        .into();
                                     backend::resolve(
                                         self.tx.clone(),
                                         request,
                                         current.track,
                                         Vec::new(),
-                                        firefox,
+                                        session,
                                         true,
+                                        self.cfg.language,
                                     );
                                 } else {
-                                    backend::discard_stream(&current.id, firefox);
+                                    backend::discard_stream(&current.id, &session);
                                     self.notice = format!(
-                                        "Аудиосервер отклонил обновлённую ссылку (HTTP {status})"
+                                        "{} (HTTP {status})",
+                                        self.t(
+                                            "Аудиосервер отклонил обновлённую ссылку",
+                                            "The audio server rejected the refreshed URL"
+                                        )
                                     );
                                 }
                             } else {
@@ -1153,7 +1292,7 @@ impl App {
                         }
                         .into();
                         j.error = e.clone();
-                        self.notice = e
+                        self.notice = self.cfg.language.job_status(&e).into()
                     }
                 }
                 self.save();
@@ -1175,7 +1314,7 @@ impl App {
                 }
             }
             Event::Catalog(CatalogResponse { id, target, result }) => match target {
-                Target::Library if id == self.library_req && self.cfg.firefox => {
+                Target::Library if id == self.library_req && self.cfg.authenticated() => {
                     self.library_state = result.as_ref().err().cloned().unwrap_or_default();
                     if let Ok(rows) = result {
                         self.account_playlists = rows;
@@ -1185,7 +1324,7 @@ impl App {
                     self.search_state = result.as_ref().err().cloned().unwrap_or_default();
                     self.results = result.unwrap_or_default();
                     if self.results.is_empty() && self.search_state.is_empty() {
-                        self.search_state = "Ничего не найдено".into();
+                        self.search_state = self.t("Ничего не найдено", "No results found").into();
                     }
                 }
                 Target::Browse(target) => {
@@ -1217,8 +1356,11 @@ impl App {
         }
         if k == K::Esc {
             self.dialog = match d {
-                Dialog::AudioDevices(..) | Dialog::Proxy(..) => Some(Dialog::Settings),
+                Dialog::AudioDevices(..) | Dialog::Proxy(..) | Dialog::Account(..) => {
+                    Some(Dialog::Settings)
+                }
                 Dialog::Text(TextInput::Proxy(editor, _), _) => Some(Dialog::Proxy(editor)),
+                Dialog::Text(TextInput::CookieFile, _) => Some(Dialog::Account(2)),
                 _ => None,
             };
             return;
@@ -1243,7 +1385,9 @@ impl App {
                         TextInput::DownloadDirectory => {
                             let p = PathBuf::from(value);
                             if !p.is_absolute() {
-                                self.notice = "Введите абсолютный путь".into();
+                                self.notice = self
+                                    .t("Введите абсолютный путь", "Enter an absolute path")
+                                    .into();
                                 self.dialog = Some(d);
                                 return;
                             }
@@ -1251,9 +1395,30 @@ impl App {
                             self.config();
                             self.dialog = Some(Dialog::Settings)
                         }
+                        TextInput::CookieFile => {
+                            let path = PathBuf::from(value);
+                            if !path.is_absolute() {
+                                self.notice = self
+                                    .t(
+                                        "Введите абсолютный путь к файлу cookies",
+                                        "Enter an absolute path to the cookie file",
+                                    )
+                                    .into();
+                                self.dialog = Some(d);
+                                return;
+                            }
+                            self.begin_login(Session::CookieFile(path));
+                            self.dialog = Some(Dialog::Account(2));
+                            return;
+                        }
                         TextInput::NewPlaylist => {
                             if self.lib.lists.contains_key(value) {
-                                self.notice = "Такой плейлист уже есть".into();
+                                self.notice = self
+                                    .t(
+                                        "Такой плейлист уже есть",
+                                        "A playlist with that name already exists",
+                                    )
+                                    .into();
                                 self.dialog = Some(d);
                                 return;
                             }
@@ -1262,10 +1427,20 @@ impl App {
                         }
                         TextInput::RenamePlaylist { original } => {
                             if !self.lib.lists.contains_key(original) {
-                                self.notice = "Плейлист больше не существует".into();
+                                self.notice = self
+                                    .t(
+                                        "Плейлист больше не существует",
+                                        "That playlist no longer exists",
+                                    )
+                                    .into();
                             } else if value != original {
                                 if self.lib.lists.contains_key(value) {
-                                    self.notice = "Такой плейлист уже есть".into();
+                                    self.notice = self
+                                        .t(
+                                            "Такой плейлист уже есть",
+                                            "A playlist with that name already exists",
+                                        )
+                                        .into();
                                     self.dialog = Some(d);
                                     return;
                                 }
@@ -1284,12 +1459,15 @@ impl App {
                                 {
                                     self.select(index);
                                 }
-                                self.notice = "Плейлист переименован".into();
+                                self.notice =
+                                    self.t("Плейлист переименован", "Playlist renamed").into();
                                 self.save();
                             }
                         }
                         TextInput::Proxy(editor, field) => {
-                            if let Err(message) = field.apply(&mut editor.config, value) {
+                            if let Err(message) =
+                                field.apply(&mut editor.config, value, self.cfg.language)
+                            {
                                 self.notice = message.into();
                                 self.dialog = Some(d);
                                 return;
@@ -1302,6 +1480,29 @@ impl App {
                     self.focus = Control::List;
                     return;
                 }
+                _ => {}
+            },
+            Dialog::Account(selected) => match k {
+                K::Up => *selected = selected.saturating_sub(1),
+                K::Down => *selected = (*selected + 1).min(2),
+                K::Enter => match *selected {
+                    0 => {
+                        self.account_changed(Session::Guest);
+                        self.notice = self.t("Выбран гостевой режим", "Guest mode enabled").into();
+                    }
+                    1 => self.begin_login(Session::Firefox),
+                    _ => {
+                        self.dialog = Some(Dialog::Text(
+                            TextInput::CookieFile,
+                            self.cfg
+                                .cookie_file
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_default(),
+                        ));
+                        return;
+                    }
+                },
                 _ => {}
             },
             Dialog::Choose(t, n, checked) => {
@@ -1343,7 +1544,11 @@ impl App {
                             self.cfg.audio_device
                         ]));
                         self.config();
-                        self.notice = format!("Аудиовыход · {}", device.description);
+                        self.notice = format!(
+                            "{} · {}",
+                            self.t("Аудиовыход", "Audio output"),
+                            device.description
+                        );
                         self.dialog = Some(Dialog::Settings);
                         return;
                     }
@@ -1378,9 +1583,17 @@ impl App {
                         self.cfg.proxy = editor.config;
                         self.config();
                         self.notice = if std::env::var_os("MUSIC_UI_PROXY").is_some() {
-                            "Прокси сохранён · MUSIC_UI_PROXY имеет приоритет".into()
+                            self.t(
+                                "Прокси сохранён · MUSIC_UI_PROXY имеет приоритет",
+                                "Proxy saved. MUSIC_UI_PROXY takes precedence.",
+                            )
+                            .into()
                         } else {
-                            "Прокси сохранён · применяется при следующем запуске".into()
+                            self.t(
+                                "Прокси сохранён · применяется при следующем запуске",
+                                "Proxy saved. It will apply after restart.",
+                            )
+                            .into()
                         };
                         self.dialog = Some(Dialog::Settings);
                         return;
@@ -1391,7 +1604,7 @@ impl App {
             },
             Dialog::Settings => match k {
                 K::Up => self.setting = self.setting.saturating_sub(1),
-                K::Down => self.setting = (self.setting + 1).min(PROXY_SETTING),
+                K::Down => self.setting = (self.setting + 1).min(LANGUAGE_SETTING),
                 K::Enter | K::Left | K::Right => match self.setting {
                     0 => {
                         self.dialog = Some(Dialog::Text(
@@ -1425,20 +1638,21 @@ impl App {
                         }));
                         return;
                     }
+                    LANGUAGE_SETTING => self.toggle_language(),
                     4 => {
-                        if k == K::Enter && !self.logging_in {
-                            if self.cfg.firefox {
-                                self.account_changed(false);
-                                self.notice = "Выбран гостевой режим".into();
-                            } else {
-                                self.logging_in = true;
-                                self.notice = "Проверяем аккаунт YouTube Music…".into();
-                                self.catalog.login();
-                            }
+                        if k == K::Enter {
+                            let selected = match self.cfg.session() {
+                                Session::Guest => 0,
+                                Session::Firefox => 1,
+                                Session::CookieFile(_) => 2,
+                            };
+                            self.dialog = Some(Dialog::Account(selected));
+                            return;
                         }
                     }
                     _ => {
                         let tx = self.tx.clone();
+                        let language = self.cfg.language;
                         thread::spawn(move || {
                             let mut parts = vec![];
                             for (n, arg) in [
@@ -1456,7 +1670,9 @@ impl App {
                                     .and_then(|s| {
                                         s.lines().next().map(|x| x.chars().take(48).collect())
                                     })
-                                    .unwrap_or("не найден".into());
+                                    .unwrap_or_else(|| {
+                                        language.text("не найден", "not found").into()
+                                    });
                                 parts.push(format!("{n} · {s}"));
                             }
                             let ok = std::process::Command::new(catalog::python())
@@ -1464,16 +1680,20 @@ impl App {
                                 .output()
                                 .is_ok_and(|o| o.status.success());
                             parts.push(format!(
-                                "Каталог и обложки · {}",
+                                "{} · {}",
+                                language.text("Каталог и обложки", "Catalog and artwork"),
                                 if ok {
-                                    "готовы"
+                                    language.text("готовы", "ready")
                                 } else {
-                                    "проверьте requirements.txt"
+                                    language.text(
+                                        "проверьте requirements.txt",
+                                        "check requirements.txt",
+                                    )
                                 }
                             ));
                             let _ = tx.send(Event::Dependencies(parts.join("\n")));
                         });
-                        self.dialog = Some(Dialog::Deps("Проверяем…".into()));
+                        self.dialog = Some(Dialog::Deps(self.t("Проверяем…", "Checking…").into()));
                         return;
                     }
                 },
@@ -1495,6 +1715,10 @@ impl App {
             DialogAction::Row(index) => match self.dialog.as_mut() {
                 Some(Dialog::Settings) => {
                     self.setting = index;
+                    K::Enter
+                }
+                Some(Dialog::Account(selected)) if index <= 2 => {
+                    *selected = index;
                     K::Enter
                 }
                 Some(Dialog::Proxy(editor)) if index <= PROXY_SAVE_ROW => {
@@ -1636,7 +1860,8 @@ impl App {
         if self.dialog.is_some() {
             if code == K::Char('u')
                 && k.modifiers.contains(KeyModifiers::CONTROL)
-                && let Some(Dialog::Text(TextInput::Proxy(..), value)) = self.dialog.as_mut()
+                && let Some(Dialog::Text(TextInput::Proxy(..) | TextInput::CookieFile, value)) =
+                    self.dialog.as_mut()
             {
                 value.clear();
                 return;
@@ -1657,7 +1882,11 @@ impl App {
             K::Char('p') => self.activate(Control::Expand),
             K::Char('g') => {
                 self.cfg.cover_mode = self.cfg.cover_mode.toggle();
-                self.notice = format!("Обложки · {}", self.cfg.cover_mode.label());
+                self.notice = format!(
+                    "{} · {}",
+                    self.t("Обложки", "Artwork"),
+                    self.cfg.cover_mode.label()
+                );
                 self.config();
             }
             K::Char(' ') => self.toggle(),
@@ -1705,7 +1934,7 @@ impl App {
                     && t.kind == "song"
                 {
                     self.lib.enqueue(t);
-                    self.notice = "Добавлено в очередь".into();
+                    self.notice = self.t("Добавлено в очередь", "Added to queue").into();
                     self.save()
                 }
             }
@@ -1849,6 +2078,19 @@ mod tests {
     }
     fn key(a: &mut App, c: char) {
         a.key(KeyEvent::from(K::Char(c)))
+    }
+
+    #[test]
+    fn stale_or_failed_sign_in_leaves_the_current_account_in_place() {
+        let mut a = app();
+        a.cfg.set_session(Session::Firefox);
+        a.login_req = Some(2);
+        let file = Session::CookieFile("/tmp/test with spaces.txt".into());
+        assert!(!a.event(Event::Login(1, file.clone(), Ok("Old account".into()))));
+        assert!(a.logging_in());
+        assert!(a.event(Event::Login(2, file, Err("Could not verify".into()))));
+        assert!(!a.logging_in());
+        assert_eq!(a.cfg.session(), Session::Firefox);
     }
     #[test]
     fn volume_limits_and_legacy_settings() {
@@ -2003,10 +2245,10 @@ mod tests {
             a.key(KeyEvent::from(K::Enter));
         }
         let dir = tempfile::tempdir()?;
-        let db = Store::open(dir.path().into())?;
+        let db = Store::open(dir.path().into(), Language::Russian)?;
         db.save(&a.lib)?;
         drop(db);
-        let saved = Store::open(dir.path().into())?.load()?;
+        let saved = Store::open(dir.path().into(), Language::Russian)?.load()?;
         assert_eq!(saved.lists["A"], vec![t.clone()]);
         assert_eq!(saved.lists["B"], vec![t]);
         assert_eq!(saved.reactions["T"].0, 1);
@@ -2027,7 +2269,7 @@ mod tests {
         a.activate(Control::Tab(2));
         a.select(2);
         let directory = tempfile::tempdir()?;
-        let store = Store::open(directory.path().to_owned())?;
+        let store = Store::open(directory.path().to_owned(), Language::Russian)?;
         store.save(&a.lib)?;
         let (writer, thread) = backend::writer(store, a.tx.clone());
         a.store = writer;
@@ -2046,7 +2288,7 @@ mod tests {
         drop(a);
         thread.join().unwrap();
 
-        let saved = Store::open(directory.path().to_owned())?.load()?;
+        let saved = Store::open(directory.path().to_owned(), Language::Russian)?.load()?;
         assert!(!saved.lists.contains_key("A"));
         assert_eq!(saved.lists["R"], vec![track_a]);
         assert_eq!(saved.lists["B"], vec![track_b]);
@@ -2233,6 +2475,54 @@ mod tests {
             .unwrap()
             .1;
         a.click(area.x, area.y);
+    }
+
+    #[test]
+    fn english_language_is_saved_and_updates_the_interface() -> anyhow::Result<()> {
+        let mut a = app();
+        let (writer, writes) = mpsc::channel();
+        a.store = writer;
+        let mut term = Terminal::new(TestBackend::new(80, 24))?;
+        let screen = |term: &Terminal<TestBackend>| {
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        key(&mut a, 's');
+        term.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        assert!(screen(&term).contains("Язык / Language  Русский"));
+        click_dialog_action(&mut a, DialogAction::Row(LANGUAGE_SETTING));
+        term.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        for label in ["Settings", "Language  English"] {
+            assert!(screen(&term).contains(label), "{label}");
+        }
+        let WriteOp::Config(saved) = writes.try_recv()? else {
+            panic!("expected saved config");
+        };
+        let restored: Config = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+        assert_eq!(restored.language, Language::English);
+        assert_eq!(a.cfg.language, Language::English);
+
+        a.key(KeyEvent::from(K::Esc));
+        term.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        assert!(screen(&term).contains("No track selected"));
+        key(&mut a, '3');
+        term.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        assert!(screen(&term).contains("Liked Music"));
+        assert!(screen(&term).contains("History"));
+
+        key(&mut a, 's');
+        for _ in 0..LANGUAGE_SETTING {
+            a.key(KeyEvent::from(K::Down));
+        }
+        a.key(KeyEvent::from(K::Enter));
+        term.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        assert!(screen(&term).contains("Настройки"));
+        assert_eq!(a.cfg.language, Language::Russian);
+        Ok(())
     }
 
     #[test]

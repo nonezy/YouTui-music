@@ -215,12 +215,54 @@ impl ArtworkImage {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Russian,
+    English,
+}
+
+impl Language {
+    pub const fn text<'a>(self, ru: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Russian => ru,
+            Self::English => en,
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        self.text("ru", "en")
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Russian => Self::English,
+            Self::English => Self::Russian,
+        }
+    }
+
+    pub fn job_status(self, status: &str) -> &str {
+        match status {
+            "Ожидает" => self.text("Ожидает", "Queued"),
+            "Загружается" => self.text("Загружается", "Downloading"),
+            "Готово" => self.text("Готово", "Done"),
+            "Ошибка" => self.text("Ошибка", "Failed"),
+            "Отменено" => self.text("Отменено", "Cancelled"),
+            "Файл отсутствует" => self.text("Файл отсутствует", "File missing"),
+            _ => status,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub volume: u8,
+    pub language: Language,
     pub audio_device: String,
     pub firefox: bool,
+    pub cookie_file: Option<PathBuf>,
     pub dir: PathBuf,
     pub format: String,
     pub cover_mode: CoverMode,
@@ -233,10 +275,36 @@ impl Default for Config {
             format: "original".into(),
             cover_mode: CoverMode::Hd,
             volume: 100,
+            language: Language::default(),
             audio_device: "auto".into(),
             firefox: false,
+            cookie_file: None,
             proxy: ProxyConfig::default(),
         }
+    }
+}
+
+impl Config {
+    pub fn session(&self) -> crate::session::Session {
+        use crate::session::Session;
+        match &self.cookie_file {
+            Some(path) => Session::CookieFile(path.clone()),
+            None if self.firefox => Session::Firefox,
+            None => Session::Guest,
+        }
+    }
+
+    pub fn set_session(&mut self, session: crate::session::Session) {
+        use crate::session::Session;
+        self.firefox = session == Session::Firefox;
+        self.cookie_file = match session {
+            Session::CookieFile(path) => Some(path),
+            _ => None,
+        };
+    }
+
+    pub fn authenticated(&self) -> bool {
+        self.firefox || self.cookie_file.is_some()
     }
 }
 
@@ -318,15 +386,17 @@ pub struct Store {
     _lock: std::fs::File,
 }
 impl Store {
-    pub fn open(dir: PathBuf) -> Result<Self> {
+    pub fn open(dir: PathBuf, language: Language) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(dir.join("library.lock"))?;
-        lock.try_lock()
-            .context("Медиатека уже открыта другим экземпляром")?;
+        lock.try_lock().context(language.text(
+            "Медиатека уже открыта другим экземпляром",
+            "Another instance is already using the library",
+        ))?;
         let db = Connection::open(dir.join("library.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS library(id INTEGER PRIMARY KEY, content TEXT NOT NULL)")?;
         Ok(Self { db, _lock: lock })
@@ -360,7 +430,7 @@ mod tests {
     #[test]
     fn migrates_legacy_queue_and_preserves_distinct_ids_across_reloads() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let store = Store::open(directory.path().to_owned())?;
+        let store = Store::open(directory.path().to_owned(), Language::Russian)?;
         let track = Item::group("song", "abcdefghijk", "Same track");
         let legacy = serde_json::json!({"queue":[track,track],"current":track});
         store
