@@ -1,0 +1,4 @@
+ytmusicapi==1.12.4
+Pillow>=11,<14
+yt-dlp[default]>=2026.3.17
+PySocks>=1.7,<2

@@ -1,0 +1,2429 @@
+use crate::{
+    backend::{self, Event, WriteOp},
+    catalog::{self, BrowseTarget, CatalogItem, CatalogResponse, HomeShelf, SearchFilter, Target},
+    model::*,
+};
+use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Sender,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct ArtworkRetry {
+    failures: usize,
+    next_attempt: Option<Instant>,
+}
+
+impl ArtworkRetry {
+    const DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+
+    fn failed(&mut self, now: Instant) {
+        self.next_attempt = Self::DELAYS.get(self.failures).map(|delay| now + *delay);
+        self.failures += 1;
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.next_attempt.is_some_and(|attempt| now >= attempt)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Control {
+    Settings,
+    Back,
+    Wave,
+    Tab(usize),
+    List,
+    Search,
+    Filter(usize),
+    Prev,
+    Pause,
+    Next,
+    Seek,
+    Volume,
+    HomeShelf(usize),
+    Expand,
+    Download,
+    Like,
+    Dislike,
+    Add,
+    Artist,
+    Create,
+    PlayAll,
+    QueueAll,
+}
+#[derive(Clone)]
+pub struct Page {
+    pub item: Item,
+    rows: Vec<CatalogItem>,
+    request: Option<(BrowseTarget, u64)>,
+    pub pos: usize,
+    pub error: String,
+    pub busy: bool,
+    return_to_player: bool,
+}
+pub enum Dialog {
+    Help,
+    Settings,
+    Proxy(ProxyEditor),
+    AudioDevices(Vec<AudioDevice>, usize),
+    Text(TextInput, String),
+    Choose(Item, usize, HashSet<String>),
+    Deps(String),
+}
+
+#[derive(Clone, Copy)]
+pub struct ProxyEditor {
+    pub config: ProxyConfig,
+    pub selected: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum ProxyField {
+    Ip,
+    Port,
+}
+
+impl ProxyField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ip => "IP-адрес прокси",
+            Self::Port => "Порт прокси",
+        }
+    }
+
+    fn value(self, config: ProxyConfig) -> String {
+        match self {
+            Self::Ip => config.ip.to_string(),
+            Self::Port => config.port.to_string(),
+        }
+    }
+
+    fn apply(self, config: &mut ProxyConfig, value: &str) -> Result<(), &'static str> {
+        match self {
+            Self::Ip => {
+                let ip = value
+                    .strip_prefix('[')
+                    .and_then(|v| v.strip_suffix(']'))
+                    .unwrap_or(value);
+                config.ip = ip.parse().map_err(|_| "Введите IP-адрес IPv4 или IPv6")?;
+            }
+            Self::Port => {
+                config.port = value.parse().map_err(|_| "Введите порт от 1 до 65535")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogAction {
+    Row(usize),
+    Apply,
+    Dismiss,
+}
+pub enum TextInput {
+    Search,
+    DownloadDirectory,
+    NewPlaylist,
+    RenamePlaylist { original: String },
+    Proxy(ProxyEditor, ProxyField),
+}
+impl TextInput {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Search => "Поиск",
+            Self::DownloadDirectory => "Папка загрузок",
+            Self::NewPlaylist => "Новый плейлист",
+            Self::RenamePlaylist { .. } => "Переименовать",
+            Self::Proxy(_, field) => field.label(),
+        }
+    }
+}
+#[derive(serde::Deserialize)]
+pub struct AudioDevice {
+    pub name: String,
+    pub description: String,
+}
+pub struct App {
+    pub lib: Library,
+    pub cfg: Config,
+    pub tab: usize,
+    pub expanded: bool,
+    pub pages: Vec<Page>,
+    pub pos: [usize; 4],
+    pub qpos: usize,
+    pub focus: Control,
+    show_button_focus: bool,
+    focus_is_fallback: bool,
+    pub hits: Vec<(Control, Rect, Option<usize>)>,
+    pub dialog: Option<Dialog>,
+    pub dialog_hits: Vec<(DialogAction, Rect)>,
+    pub setting: usize,
+    pub logging_in: bool,
+    home: Vec<HomeShelf>,
+    pub home_active: Option<usize>,
+    account_playlists: Vec<CatalogItem>,
+    pub library_state: String,
+    library_req: u64,
+    results: Vec<CatalogItem>,
+    pub query: String,
+    pub filter: usize,
+    pub search_state: String,
+    pub home_state: String,
+    pub notice: String,
+    pub paused: bool,
+    pub playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub arts: HashMap<String, Artwork>,
+    pub native_art: bool,
+    pub cell_size: crate::graphics::CellSize,
+    pub art_placements: Vec<crate::graphics::Placement>,
+    pub fetching: HashSet<String>,
+    pub visible_art: HashSet<String>,
+    art_retries: HashMap<String, ArtworkRetry>,
+    pub tx: Sender<Event>,
+    pub ipc: Sender<Value>,
+    pub store: Sender<WriteOp>,
+    pub worker: Option<(usize, Arc<AtomicBool>, thread::JoinHandle<()>)>,
+    seq: u64,
+    home_req: u64,
+    search_req: u64,
+    catalog: catalog::Client,
+    play_req: Option<PlaybackRequest>,
+    playback_serial: Arc<AtomicU64>,
+    pub pending: bool,
+    entry: Option<i64>,
+    stream_firefox: Option<bool>,
+    request_firefox: bool,
+    resume: Option<(f64, bool)>,
+    past: Vec<QueueEntry>,
+    pub quit: bool,
+}
+pub const FILTERS: [&str; 4] = ["Треки", "Альбомы", "Артисты", "Плейлисты"];
+const PROXY_SETTING: usize = 6;
+const PROXY_SAVE_ROW: usize = 4;
+impl App {
+    pub fn new(
+        lib: Library,
+        cfg: Config,
+        tx: Sender<Event>,
+        ipc: Sender<Value>,
+        store: Sender<WriteOp>,
+        playback_serial: Arc<AtomicU64>,
+    ) -> Self {
+        let catalog = catalog::Client::spawn(tx.clone());
+        Self {
+            lib,
+            cfg,
+            tx,
+            ipc,
+            store,
+            tab: 0,
+            expanded: false,
+            pages: vec![],
+            pos: [0; 4],
+            qpos: 0,
+            focus: Control::List,
+            show_button_focus: true,
+            focus_is_fallback: false,
+            hits: vec![],
+            dialog: None,
+            dialog_hits: vec![],
+            setting: 0,
+            logging_in: false,
+            home: vec![],
+            home_active: Some(0),
+            account_playlists: vec![],
+            library_state: String::new(),
+            library_req: 0,
+            results: vec![],
+            query: String::new(),
+            filter: 0,
+            search_state: "Введите запрос клавишей /".into(),
+            home_state: String::new(),
+            notice: String::new(),
+            paused: false,
+            playing: false,
+            position: 0.,
+            duration: 0.,
+            arts: HashMap::new(),
+            native_art: false,
+            cell_size: crate::graphics::CellSize::default(),
+            art_placements: Vec::new(),
+            fetching: HashSet::new(),
+            visible_art: HashSet::new(),
+            art_retries: HashMap::new(),
+            worker: None,
+            seq: 0,
+            home_req: 0,
+            search_req: 0,
+            catalog,
+            play_req: None,
+            playback_serial,
+            pending: false,
+            entry: None,
+            stream_firefox: None,
+            request_firefox: false,
+            resume: None,
+            past: vec![],
+            quit: false,
+        }
+    }
+    fn id(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+    pub fn save(&self) {
+        let _ = self
+            .store
+            .send(WriteOp::Library(Box::new(self.lib.clone())));
+    }
+    fn config(&self) {
+        let _ = self.store.send(WriteOp::Config(self.cfg.clone()));
+    }
+    fn request(&mut self, target: Target) -> u64 {
+        let id = self.id();
+        self.catalog.request(id, target, self.cfg.firefox);
+        id
+    }
+    fn set_volume(&mut self, value: u8) {
+        self.cfg.volume = value.min(100);
+        self.command(json!(["set_property", "volume", self.cfg.volume]));
+        self.config();
+    }
+
+    fn volume(&mut self, delta: i16) {
+        self.set_volume((i16::from(self.cfg.volume) + delta).clamp(0, 100) as u8);
+    }
+
+    pub fn refresh_account_playlists(&mut self) {
+        if self.cfg.firefox {
+            self.library_state = "Загружаем плейлисты аккаунта…".into();
+            self.library_req = self.request(Target::Library);
+        }
+    }
+    fn account_changed(&mut self, enabled: bool) {
+        self.cfg.firefox = enabled;
+        self.config();
+        self.pages.clear();
+        self.library_req = 0;
+        self.library_state.clear();
+        self.account_playlists.clear();
+        self.home_active = Some(0);
+        self.home.clear();
+        self.load_home();
+        self.refresh_account_playlists();
+        if !self.query.is_empty() {
+            self.search();
+        }
+    }
+    pub fn load_home(&mut self) {
+        self.home_state = "Загрузка подборок…".into();
+        self.home_req = self.request(Target::Home);
+    }
+    fn search(&mut self) {
+        self.pages.clear();
+        self.results.clear();
+        self.pos[1] = 0;
+        self.search_state = "Поиск…".into();
+        self.search_req = self.request(Target::Search {
+            query: self.query.clone(),
+            filter: SearchFilter::ALL[self.filter],
+        });
+    }
+    pub fn home_titles(&self) -> Vec<&str> {
+        if self.home.is_empty() {
+            vec!["Недавние и Liked Music", "Миксы YouTube Music"]
+        } else {
+            self.home.iter().map(|shelf| shelf.title.as_str()).collect()
+        }
+    }
+
+    pub fn home_entries(&self) -> Vec<Item> {
+        let Some(index) = self.home_active else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        if index == 0 {
+            if self.cfg.firefox {
+                items.push(
+                    self.account_playlists
+                        .iter()
+                        .map(CatalogItem::view)
+                        .find(|entry| entry.id.trim_start_matches("VL") == "LM")
+                        .unwrap_or_else(|| Item::group("playlist", "LM", "Liked Music")),
+                );
+            }
+            items.extend(self.lib.recent_playlists.iter().cloned());
+        }
+        if let Some(shelf) = self.home.get(index) {
+            items.extend(shelf.items.iter().map(CatalogItem::view));
+        }
+        let mut present = HashSet::new();
+        items.retain(|entry| {
+            present.insert((
+                entry.kind.clone(),
+                entry.id.trim_start_matches("VL").to_owned(),
+            ))
+        });
+        items
+    }
+
+    pub fn rows(&self) -> Vec<Item> {
+        if self.expanded {
+            return self
+                .lib
+                .queue
+                .iter()
+                .map(|entry| entry.track.clone())
+                .collect();
+        }
+        if let Some(p) = self.pages.last() {
+            return match p.item.kind.as_str() {
+                "likes" => self
+                    .lib
+                    .reactions
+                    .values()
+                    .filter(|x| x.0 == 1)
+                    .map(|x| x.1.clone())
+                    .collect(),
+                "history" => self.lib.history.clone(),
+                "local" => self.lib.lists.get(&p.item.id).cloned().unwrap_or_default(),
+                _ => p.rows.iter().map(CatalogItem::view).collect(),
+            };
+        }
+        match self.tab {
+            0 => self
+                .lib
+                .history
+                .iter()
+                .take(4)
+                .cloned()
+                .chain(self.home_entries())
+                .collect(),
+            1 => self.results.iter().map(CatalogItem::view).collect(),
+            2 => [
+                Item::group("likes", "", "Понравившиеся"),
+                Item::group("history", "", "История"),
+            ]
+            .into_iter()
+            .chain(self.lib.lists.keys().map(|n| Item::group("local", n, n)))
+            .chain(self.account_playlists.iter().map(CatalogItem::view))
+            .collect(),
+            _ => self.lib.jobs.iter().map(|j| j.track.clone()).collect(),
+        }
+    }
+    pub fn index(&self) -> usize {
+        if self.expanded {
+            self.qpos
+        } else if let Some(p) = self.pages.last() {
+            p.pos
+        } else {
+            self.pos[self.tab]
+        }
+    }
+    pub fn select(&mut self, n: usize) {
+        let n = n.min(self.rows().len().saturating_sub(1));
+        if self.expanded {
+            self.qpos = n
+        } else if let Some(p) = self.pages.last_mut() {
+            p.pos = n
+        } else {
+            self.pos[self.tab] = n
+        }
+    }
+    pub fn scroll(&mut self, down: bool) {
+        if self.dialog.is_some() {
+            if matches!(
+                self.dialog,
+                Some(
+                    Dialog::Settings
+                        | Dialog::Proxy(..)
+                        | Dialog::AudioDevices(..)
+                        | Dialog::Choose(..)
+                )
+            ) {
+                self.dialog_key(if down { K::Down } else { K::Up });
+            }
+            return;
+        }
+        let index = self.index();
+        self.select(if down {
+            index + 1
+        } else {
+            index.saturating_sub(1)
+        });
+    }
+    pub fn selected(&self) -> Option<Item> {
+        self.rows().get(self.index()).cloned()
+    }
+    fn action_track(&self) -> Option<Item> {
+        if self.expanded {
+            self.lib.current.clone()
+        } else {
+            self.selected()
+                .filter(|x| x.kind == "song")
+                .or_else(|| self.lib.current.clone())
+        }
+    }
+    fn selected_catalog_item(&self) -> Option<CatalogItem> {
+        if self.expanded {
+            return None;
+        }
+        if let Some(page) = self.pages.last() {
+            return page.rows.get(page.pos).cloned();
+        }
+        match self.tab {
+            1 => self.results.get(self.pos[1]).cloned(),
+            _ => None,
+        }
+    }
+
+    fn open(&mut self, item: Item, target: Option<BrowseTarget>) {
+        if item.kind == "song" {
+            self.play(item);
+            return;
+        }
+        let return_to_player = self.expanded;
+        self.expanded = false;
+        let request = target.map(|target| {
+            let id = self.request(Target::Browse(target.clone()));
+            (target, id)
+        });
+        self.pages.push(Page {
+            item,
+            rows: vec![],
+            pos: 0,
+            error: String::new(),
+            busy: request.is_some(),
+            request,
+            return_to_player,
+        });
+        self.focus = Control::List;
+    }
+    fn begin_playback_request(&mut self, entry_id: QueueEntryId) -> PlaybackRequest {
+        let request = PlaybackRequest {
+            serial: self.id(),
+            entry_id,
+        };
+        self.play_req = Some(request);
+        self.playback_serial
+            .store(request.serial, Ordering::Release);
+        request
+    }
+
+    fn play(&mut self, track: Item) {
+        let entry = self.lib.entry(track);
+        self.play_entry(entry, true);
+    }
+
+    fn current_entry(&self) -> Option<QueueEntry> {
+        Some(QueueEntry {
+            entry_id: self.lib.current_entry_id?,
+            track: self.lib.current.clone()?,
+        })
+    }
+
+    fn play_entry(&mut self, entry: QueueEntry, remember_previous: bool) {
+        if remember_previous
+            && let Some(old) = self.current_entry()
+            && old.entry_id != entry.entry_id
+        {
+            self.past.push(old);
+        }
+        let request = self.begin_playback_request(entry.entry_id);
+        self.lib.current_entry_id = Some(entry.entry_id);
+        let t = entry.track;
+        self.pending = true;
+        self.entry = None;
+        self.stream_firefox = None;
+        self.resume = None;
+        self.playing = false;
+        self.position = 0.;
+        self.duration = t.seconds as f64;
+        let mut paths: Vec<_> = self
+            .lib
+            .jobs
+            .iter()
+            .filter(|j| j.track.id == t.id)
+            .filter_map(|j| j.path.clone())
+            .collect();
+        if !self.expanded
+            && self.tab == 3
+            && self.pages.is_empty()
+            && let Some(j) = self.lib.jobs.get(self.pos[3])
+            && j.track.id == t.id
+            && let Some(p) = &j.path
+            && let Some(i) = paths.iter().position(|candidate| candidate == p)
+        {
+            paths.swap(0, i);
+        }
+        self.lib.current = Some(t.clone());
+        self.command(json!(["stop"]));
+        self.notice = "Открытие трека…".into();
+        self.request_firefox = self.cfg.firefox;
+        backend::resolve(
+            self.tx.clone(),
+            request,
+            t,
+            paths,
+            self.request_firefox,
+            false,
+        );
+        self.save();
+    }
+    fn command(&self, c: Value) {
+        let _ = self.ipc.send(json!({"command":c}));
+    }
+    fn next(&mut self) {
+        if !self.lib.queue.is_empty() {
+            let entry = self.lib.queue.remove(0);
+            self.play_entry(entry, true);
+            self.select(self.index());
+        } else {
+            self.notice = "Очередь пуста".into()
+        }
+    }
+    fn prev(&mut self) {
+        if self.position > 3. {
+            self.command(json!(["seek", 0, "absolute"]));
+        } else if let Some(previous) = self.past.pop() {
+            if let Some(current) = self.current_entry() {
+                self.lib.queue.insert(0, current);
+            }
+            self.play_entry(previous, false);
+        }
+    }
+
+    fn wave(&mut self) {
+        let mix = self
+            .home
+            .iter()
+            .flat_map(|shelf| &shelf.items)
+            .filter_map(|entry| {
+                let target = entry.browse_target()?;
+                if !matches!(target, BrowseTarget::Playlist(_)) {
+                    return None;
+                }
+                let item = entry.view();
+                let priority = match item.title.to_ascii_lowercase().as_str() {
+                    "discover mix" => 0,
+                    "replay mix" => 1,
+                    _ => return None,
+                };
+                Some((priority, item, target))
+            })
+            .min_by_key(|(priority, _, _)| *priority);
+        if let Some((_, item, target)) = mix {
+            self.open(item, Some(target));
+        } else {
+            self.notice = if !self.cfg.firefox {
+                "Войдите в YouTube Music для Discover Mix и Replay Mix.".into()
+            } else if self.home.is_empty() {
+                "Миксы ещё не загружены · r обновить главную".into()
+            } else {
+                "YouTube Music не вернул Discover Mix или Replay Mix.".into()
+            };
+        }
+    }
+
+    fn remember_playlist(&mut self) {
+        if let Some(page) = self.pages.last()
+            && matches!(page.item.kind.as_str(), "local" | "playlist" | "likes")
+        {
+            self.lib.record_playlist(page.item.clone());
+        }
+    }
+    fn add_job(&mut self, t: Item) {
+        if let Some(i) = self
+            .lib
+            .jobs
+            .iter()
+            .position(|j| j.track.id == t.id && j.format == self.cfg.format)
+        {
+            let j = &mut self.lib.jobs[i];
+            if matches!(
+                j.status.as_str(),
+                "Ошибка" | "Отменено" | "Файл отсутствует"
+            ) {
+                j.status = "Ожидает".into();
+                j.error.clear();
+                j.dir = self.cfg.dir.clone();
+            } else {
+                self.notice = j.status.clone();
+                return;
+            }
+        } else {
+            self.lib.jobs.push(Job {
+                track: t,
+                dir: self.cfg.dir.clone(),
+                format: self.cfg.format.clone(),
+                status: "Ожидает".into(),
+                path: None,
+                error: String::new(),
+            })
+        }
+        self.save();
+        self.pump();
+    }
+    pub fn pump(&mut self) {
+        if self.worker.is_none()
+            && let Some(i) = self.lib.jobs.iter().position(|j| j.status == "Ожидает")
+        {
+            self.lib.jobs[i].status = "Загружается".into();
+            let stop = Arc::new(AtomicBool::new(false));
+            let h = backend::download(
+                self.tx.clone(),
+                i,
+                self.lib.jobs[i].clone(),
+                stop.clone(),
+                self.cfg.firefox,
+            );
+            self.worker = Some((i, stop, h));
+            self.save();
+        }
+    }
+    fn toggle(&mut self) {
+        if self.playing {
+            self.command(json!(["cycle", "pause"]))
+        } else if !self.pending {
+            if let Some(entry) = self.current_entry() {
+                self.play_entry(entry, false);
+            } else if let Some(track) = self.lib.current.clone().or_else(|| self.action_track()) {
+                self.play(track);
+            }
+        }
+    }
+
+    pub fn activate(&mut self, c: Control) {
+        self.focus = c.clone();
+        self.show_button_focus = false;
+        self.focus_is_fallback = false;
+        match c {
+            Control::Back => self.go_back(),
+            Control::Settings => {
+                self.dialog = Some(Dialog::Settings);
+                self.setting = 0
+            }
+            Control::Wave => self.wave(),
+            Control::Tab(n) => {
+                self.tab = n;
+                if n == 3 {
+                    let files: Vec<_> = self
+                        .lib
+                        .jobs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, j)| j.path.clone().map(|p| (i, p)))
+                        .collect();
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        for (i, p) in files {
+                            if !p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                                let _ = tx.send(Event::Missing(i, p));
+                            }
+                        }
+                    });
+                }
+                self.expanded = false;
+                self.pages.clear();
+                self.focus = Control::List
+            }
+            Control::Expand => {
+                self.expanded = !self.expanded;
+                self.focus = Control::List
+            }
+            Control::List => {
+                if let Some(item) = self.selected_catalog_item() {
+                    if matches!(item, CatalogItem::Track { .. }) {
+                        self.remember_playlist();
+                    }
+                    self.open(item.view(), item.browse_target());
+                } else if let Some(t) = self.selected() {
+                    if self.expanded {
+                        let entry = self.lib.queue.remove(self.qpos);
+                        self.select(self.qpos);
+                        self.play_entry(entry, true)
+                    } else if self.tab == 3
+                        && self.pages.is_empty()
+                        && self.lib.jobs[self.index()].status != "Готово"
+                    {
+                        self.retry_job()
+                    } else {
+                        if t.kind == "song" {
+                            self.remember_playlist();
+                        }
+                        let target = match t.kind.as_str() {
+                            "playlist" => Some(BrowseTarget::Playlist(t.id.clone())),
+                            "album" => Some(BrowseTarget::Album(t.id.clone())),
+                            "artist" => Some(BrowseTarget::Artist(t.id.clone())),
+                            _ => None,
+                        };
+                        self.open(t, target)
+                    }
+                } else if self.tab == 1 && self.pages.is_empty() {
+                    self.dialog = Some(Dialog::Text(TextInput::Search, self.query.clone()))
+                }
+            }
+            Control::Search => {
+                if self.tab != 1 || self.expanded || !self.pages.is_empty() {
+                    self.activate(Control::Tab(1));
+                }
+                self.dialog = Some(Dialog::Text(TextInput::Search, self.query.clone()));
+            }
+            Control::Filter(filter) => {
+                if filter != self.filter {
+                    self.filter = filter;
+                    if !self.query.is_empty() {
+                        self.search()
+                    }
+                }
+            }
+            Control::Pause => self.toggle(),
+            Control::Next => self.next(),
+            Control::Prev => self.prev(),
+            Control::Seek | Control::Volume => {}
+            Control::HomeShelf(index) => {
+                self.home_active = if self.home_active == Some(index) {
+                    None
+                } else {
+                    Some(index)
+                };
+                self.pos[0] = self.lib.history.len().min(4);
+                self.select(self.pos[0]);
+            }
+            Control::Artist => {
+                if let Some(track) = self
+                    .lib
+                    .current
+                    .clone()
+                    .filter(|track| !track.artist.is_empty())
+                {
+                    if !track.aid.is_empty() {
+                        self.open(
+                            Item::group("artist", &track.aid, &track.artist),
+                            Some(BrowseTarget::Artist(track.aid)),
+                        );
+                    } else {
+                        self.activate(Control::Tab(1));
+                        self.filter = 2;
+                        self.query = track.artist;
+                        self.search();
+                    }
+                }
+            }
+            Control::Create => {
+                self.dialog = Some(Dialog::Text(TextInput::NewPlaylist, String::new()))
+            }
+            Control::PlayAll | Control::QueueAll => {
+                let mut rows = self
+                    .rows()
+                    .into_iter()
+                    .filter(|x| x.kind == "song")
+                    .collect::<Vec<_>>();
+                if c == Control::PlayAll && !rows.is_empty() {
+                    self.remember_playlist();
+                    let first = rows.remove(0);
+                    let entries: Vec<_> = rows
+                        .into_iter()
+                        .map(|track| self.lib.entry(track))
+                        .collect();
+                    self.lib.queue.splice(0..0, entries);
+                    self.play(first)
+                } else {
+                    for track in rows {
+                        self.lib.enqueue(track);
+                    }
+                    self.save()
+                }
+            }
+            _ => {
+                let Some(t) = self.action_track() else {
+                    self.notice = "Сначала выберите трек".into();
+                    return;
+                };
+                match c {
+                    Control::Download => self.add_job(t),
+                    Control::Like | Control::Dislike => {
+                        self.lib.react(t, if c == Control::Like { 1 } else { -1 });
+                        self.save()
+                    }
+                    Control::Add => self.dialog = Some(Dialog::Choose(t, 0, HashSet::new())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    fn retry_job(&mut self) {
+        let i = self.index();
+        if let Some(j) = self.lib.jobs.get_mut(i)
+            && matches!(
+                j.status.as_str(),
+                "Ошибка" | "Отменено" | "Файл отсутствует"
+            )
+        {
+            j.status = "Ожидает".into();
+            j.error.clear();
+            self.save();
+            self.pump()
+        }
+    }
+    pub fn art(&mut self, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if !self.visible_art.contains(url) {
+            self.visible_art.insert(url.into());
+        }
+        if !self.arts.contains_key(url)
+            && self.fetching.len() < 4
+            && self
+                .art_retries
+                .get(url)
+                .is_none_or(|retry| retry.due(Instant::now()))
+            && self.fetching.insert(url.into())
+        {
+            self.catalog.cover(url.into())
+        }
+    }
+
+    pub fn art_retry_due(&self, now: Instant) -> bool {
+        self.fetching.len() < 4
+            && self.visible_art.iter().any(|url| {
+                !self.fetching.contains(url)
+                    && self
+                        .art_retries
+                        .get(url)
+                        .is_some_and(|retry| retry.due(now))
+            })
+    }
+
+    fn retry_visible_art(&mut self) {
+        self.art_retries
+            .retain(|url, _| !self.visible_art.contains(url) || self.fetching.contains(url));
+    }
+    pub fn event(&mut self, e: Event) -> bool {
+        match e {
+            Event::Missing(i, p) => {
+                if let Some(j) = self.lib.jobs.get_mut(i)
+                    && j.status == "Готово"
+                    && j.path.as_ref() == Some(&p)
+                {
+                    j.path = None;
+                    j.status = "Файл отсутствует".into();
+                    self.save();
+                }
+            }
+            Event::Login(result) => {
+                self.logging_in = false;
+                match result {
+                    Ok(name) => {
+                        self.account_changed(true);
+                        self.notice = format!("Вход выполнен · {name}");
+                    }
+                    Err(error) => self.notice = error,
+                }
+            }
+            Event::Dependencies(s) => {
+                if matches!(self.dialog, Some(Dialog::Deps(_))) {
+                    self.dialog = Some(Dialog::Deps(s))
+                }
+            }
+            Event::Notice(s) => self.notice = s,
+            Event::PlayerError(serial, error) => {
+                if serial == Some(backend::AUDIO_DEVICES_REQUEST) {
+                    if matches!(self.dialog, Some(Dialog::AudioDevices(..))) {
+                        self.dialog = Some(Dialog::Deps(error));
+                    }
+                    return true;
+                }
+                if serial.is_some() && serial != self.play_req.map(|request| request.serial) {
+                    return false;
+                }
+                self.notice = error;
+                if serial.is_some() {
+                    self.pending = false;
+                }
+            }
+            Event::Art(url, cover) => {
+                if !self.fetching.remove(&url) {
+                    return false;
+                }
+                if let Some(cover) = cover {
+                    self.art_retries.remove(&url);
+                    if self.arts.len() >= 128
+                        && let Some(old) = self
+                            .arts
+                            .keys()
+                            .find(|key| !self.visible_art.contains(*key))
+                            .cloned()
+                    {
+                        self.arts.remove(&old);
+                    }
+                    self.arts.insert(url, cover);
+                } else {
+                    if self.art_retries.len() >= 1024
+                        && !self.art_retries.contains_key(&url)
+                        && let Some(old) = self
+                            .art_retries
+                            .keys()
+                            .find(|key| {
+                                !self.visible_art.contains(*key) && !self.fetching.contains(*key)
+                            })
+                            .cloned()
+                    {
+                        self.art_retries.remove(&old);
+                    }
+                    self.art_retries
+                        .entry(url)
+                        .or_default()
+                        .failed(Instant::now());
+                }
+            }
+            Event::Source(request, r)
+                if Some(request) == self.play_req
+                    && Some(request.entry_id) == self.lib.current_entry_id =>
+            {
+                match r {
+                    Ok(source) => {
+                        let cmd = match source {
+                            backend::Source::File(p) => json!(["loadfile", p, "replace"]),
+                            backend::Source::Stream { url, agent } => {
+                                self.stream_firefox = Some(self.request_firefox);
+                                let mut options = json!({"user-agent":agent});
+                                if let Some((position, _)) = self.resume
+                                    && position > 0.0
+                                {
+                                    options["start"] = json!(format!("{position:.3}"));
+                                }
+                                json!(["loadfile", url, "replace", -1, options])
+                            }
+                        };
+                        self.command(json!([
+                            "set_property",
+                            "audio-device",
+                            self.cfg.audio_device
+                        ]));
+                        self.command(json!(["set_property", "volume", self.cfg.volume.min(100)]));
+                        let _ = self
+                            .ipc
+                            .send(json!({"command":cmd,"request_id":request.serial}));
+                        self.paused = self.resume.is_some_and(|(_, paused)| paused);
+                        self.command(json!(["set_property", "pause", self.paused]));
+                    }
+                    Err(e) => {
+                        self.pending = false;
+                        self.notice = format!("Воспроизведение: {e}")
+                    }
+                }
+            }
+            Event::Audio(v) => {
+                if v["request_id"].as_u64() == Some(backend::AUDIO_DEVICES_REQUEST) {
+                    if matches!(self.dialog, Some(Dialog::AudioDevices(..))) {
+                        let devices: Vec<AudioDevice> =
+                            serde_json::from_value(v["data"].clone()).unwrap_or_default();
+                        let index = devices
+                            .iter()
+                            .position(|device| device.name == self.cfg.audio_device)
+                            .unwrap_or(0);
+                        self.dialog = if devices.is_empty() {
+                            Some(Dialog::Deps("mpv не вернул список аудиоустройств.".into()))
+                        } else {
+                            Some(Dialog::AudioDevices(devices, index))
+                        };
+                    }
+                    return true;
+                }
+                if let Some(serial) = v["request_id"].as_u64().filter(|&serial| serial != 0) {
+                    if Some(serial) != self.play_req.map(|request| request.serial) {
+                        return false;
+                    }
+                    if v["error"] != "success" {
+                        self.notice = format!("mpv: {}", v["error"]);
+                        self.pending = false
+                    } else {
+                        self.entry = v["data"]["playlist_entry_id"].as_i64()
+                    }
+                }
+                match v["event"].as_str() {
+                    Some("property-change")
+                        if self.entry.is_some()
+                            && self.entry == v["playlist_entry_id"].as_i64() =>
+                    {
+                        match v["name"].as_str() {
+                            Some("pause") => self.paused = v["data"].as_bool().unwrap_or(false),
+                            Some("duration") => {
+                                if let Some(n) = v["data"].as_f64() {
+                                    self.duration = n
+                                }
+                            }
+                            Some("time-pos") => {
+                                let Some(p) = v["data"].as_f64().filter(|_| self.entry.is_some())
+                                else {
+                                    return false;
+                                };
+                                let changed = p as u64 != self.position as u64;
+                                self.position = p;
+                                if !changed {
+                                    return false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("file-loaded")
+                        if self.entry.is_some()
+                            && self.entry == v["playlist_entry_id"].as_i64() =>
+                    {
+                        self.playing = true;
+                        self.pending = false;
+                        self.notice.clear();
+                        if let Some(t) = self.lib.current.clone() {
+                            self.lib.record(t);
+                            self.save()
+                        }
+                    }
+                    Some("end-file")
+                        if self.entry.is_some()
+                            && self.entry == v["playlist_entry_id"].as_i64() =>
+                    {
+                        self.playing = false;
+                        self.pending = false;
+                        self.entry = None;
+                        if v["reason"] == "eof" {
+                            self.next()
+                        } else if v["reason"] == "error" {
+                            if let Some(status @ (403 | 410)) = v["stream_http_rejection"].as_u64()
+                                && let Some(firefox) = self.stream_firefox
+                                && let Some(current) = self.current_entry()
+                            {
+                                if self.resume.is_none() {
+                                    self.resume = Some((self.position, self.paused));
+                                    self.request_firefox = firefox;
+                                    let request = self.begin_playback_request(current.entry_id);
+                                    self.pending = true;
+                                    self.notice = "Обновление ссылки на аудиопоток…".into();
+                                    backend::resolve(
+                                        self.tx.clone(),
+                                        request,
+                                        current.track,
+                                        Vec::new(),
+                                        firefox,
+                                        true,
+                                    );
+                                } else {
+                                    backend::discard_stream(&current.id, firefox);
+                                    self.notice = format!(
+                                        "Аудиосервер отклонил обновлённую ссылку (HTTP {status})"
+                                    );
+                                }
+                            } else {
+                                self.notice = format!("mpv: {}", v["file_error"]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Job(i, r) => {
+                self.worker.take();
+                let j = &mut self.lib.jobs[i];
+                match r {
+                    Ok(path) => {
+                        j.path = Some(path);
+                        j.status = "Готово".into()
+                    }
+                    Err(e) => {
+                        j.status = if e == "Отменено" {
+                            "Отменено"
+                        } else {
+                            "Ошибка"
+                        }
+                        .into();
+                        j.error = e.clone();
+                        self.notice = e
+                    }
+                }
+                self.save();
+                self.pump()
+            }
+            Event::Home(id, result) if id == self.home_req => {
+                self.home_state = result.as_ref().err().cloned().unwrap_or_default();
+                if let Ok(shelves) = result {
+                    self.home = shelves;
+                    if self
+                        .home_active
+                        .is_some_and(|index| index >= self.home.len())
+                    {
+                        self.home_active = Some(0);
+                    }
+                }
+                if self.tab == 0 && !self.expanded && self.pages.is_empty() {
+                    self.select(self.index());
+                }
+            }
+            Event::Catalog(CatalogResponse { id, target, result }) => match target {
+                Target::Library if id == self.library_req && self.cfg.firefox => {
+                    self.library_state = result.as_ref().err().cloned().unwrap_or_default();
+                    if let Ok(rows) = result {
+                        self.account_playlists = rows;
+                    }
+                }
+                Target::Search { .. } if id == self.search_req => {
+                    self.search_state = result.as_ref().err().cloned().unwrap_or_default();
+                    self.results = result.unwrap_or_default();
+                    if self.results.is_empty() && self.search_state.is_empty() {
+                        self.search_state = "Ничего не найдено".into();
+                    }
+                }
+                Target::Browse(target) => {
+                    let Some(page) = self.pages.iter_mut().find(|page| {
+                        page.request
+                            .as_ref()
+                            .is_some_and(|(expected, serial)| *serial == id && *expected == target)
+                    }) else {
+                        return false;
+                    };
+                    page.busy = false;
+                    page.error = result.as_ref().err().cloned().unwrap_or_default();
+                    page.rows = result.unwrap_or_default();
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+    fn dialog_key(&mut self, k: K) {
+        let Some(mut d) = self.dialog.take() else {
+            return;
+        };
+        match k {
+            K::Up | K::Down => self.show_button_focus = true,
+            K::Enter => self.show_button_focus = false,
+            _ => {}
+        }
+        if k == K::Esc {
+            self.dialog = match d {
+                Dialog::AudioDevices(..) | Dialog::Proxy(..) => Some(Dialog::Settings),
+                Dialog::Text(TextInput::Proxy(editor, _), _) => Some(Dialog::Proxy(editor)),
+                _ => None,
+            };
+            return;
+        }
+        match &mut d {
+            Dialog::Text(input, s) => match k {
+                K::Backspace => {
+                    s.pop();
+                }
+                K::Char(c) => s.push(c),
+                K::Enter => {
+                    let value = s.trim();
+                    if value.is_empty() && !matches!(input, TextInput::Proxy(..)) {
+                        self.dialog = Some(d);
+                        return;
+                    }
+                    match input {
+                        TextInput::Search => {
+                            self.query = value.into();
+                            self.search()
+                        }
+                        TextInput::DownloadDirectory => {
+                            let p = PathBuf::from(value);
+                            if !p.is_absolute() {
+                                self.notice = "Введите абсолютный путь".into();
+                                self.dialog = Some(d);
+                                return;
+                            }
+                            self.cfg.dir = p;
+                            self.config();
+                            self.dialog = Some(Dialog::Settings)
+                        }
+                        TextInput::NewPlaylist => {
+                            if self.lib.lists.contains_key(value) {
+                                self.notice = "Такой плейлист уже есть".into();
+                                self.dialog = Some(d);
+                                return;
+                            }
+                            self.lib.lists.insert(value.into(), Vec::new());
+                            self.save();
+                        }
+                        TextInput::RenamePlaylist { original } => {
+                            if !self.lib.lists.contains_key(original) {
+                                self.notice = "Плейлист больше не существует".into();
+                            } else if value != original {
+                                if self.lib.lists.contains_key(value) {
+                                    self.notice = "Такой плейлист уже есть".into();
+                                    self.dialog = Some(d);
+                                    return;
+                                }
+                                let rows = self.lib.lists.remove(original).unwrap();
+                                self.lib.lists.insert(value.into(), rows);
+                                for item in &mut self.lib.recent_playlists {
+                                    if item.kind == "local" && item.id == *original {
+                                        item.id = value.into();
+                                        item.title = value.into();
+                                    }
+                                }
+                                if let Some(index) = self
+                                    .rows()
+                                    .iter()
+                                    .position(|item| item.kind == "local" && item.id == value)
+                                {
+                                    self.select(index);
+                                }
+                                self.notice = "Плейлист переименован".into();
+                                self.save();
+                            }
+                        }
+                        TextInput::Proxy(editor, field) => {
+                            if let Err(message) = field.apply(&mut editor.config, value) {
+                                self.notice = message.into();
+                                self.dialog = Some(d);
+                                return;
+                            }
+                            self.notice.clear();
+                            self.dialog = Some(Dialog::Proxy(*editor));
+                            return;
+                        }
+                    }
+                    self.focus = Control::List;
+                    return;
+                }
+                _ => {}
+            },
+            Dialog::Choose(t, n, checked) => {
+                let names = self.lib.lists.keys().cloned().collect::<Vec<_>>();
+                match k {
+                    K::Down => *n = (*n + 1).min(names.len().saturating_sub(1)),
+                    K::Up => *n = n.saturating_sub(1),
+                    K::Char(' ') => {
+                        if let Some(name) = names.get(*n)
+                            && !checked.remove(name)
+                        {
+                            checked.insert(name.clone());
+                        }
+                    }
+                    K::Enter => {
+                        if checked.is_empty()
+                            && let Some(name) = names.get(*n)
+                        {
+                            checked.insert(name.clone());
+                        }
+                        for name in checked.iter() {
+                            self.lib.add_to(name, t.clone())
+                        }
+                        self.save();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            Dialog::AudioDevices(devices, selected) => match k {
+                K::Up => *selected = selected.saturating_sub(1),
+                K::Down => *selected = (*selected + 1).min(devices.len().saturating_sub(1)),
+                K::Enter => {
+                    if let Some(device) = devices.get(*selected) {
+                        self.cfg.audio_device = device.name.clone();
+                        self.command(json!([
+                            "set_property",
+                            "audio-device",
+                            self.cfg.audio_device
+                        ]));
+                        self.config();
+                        self.notice = format!("Аудиовыход · {}", device.description);
+                        self.dialog = Some(Dialog::Settings);
+                        return;
+                    }
+                }
+                _ => {}
+            },
+            Dialog::Proxy(editor) => match k {
+                K::Up => editor.selected = editor.selected.saturating_sub(1),
+                K::Down => editor.selected = (editor.selected + 1).min(PROXY_SAVE_ROW),
+                K::Enter | K::Left | K::Right => match editor.selected {
+                    0 => {
+                        editor.config.enabled = match k {
+                            K::Left => false,
+                            K::Right => true,
+                            _ => !editor.config.enabled,
+                        };
+                    }
+                    1 => editor.config.protocol = editor.config.protocol.cycle(k == K::Left),
+                    row @ 2..=3 if k == K::Enter => {
+                        let field = if row == 2 {
+                            ProxyField::Ip
+                        } else {
+                            ProxyField::Port
+                        };
+                        self.dialog = Some(Dialog::Text(
+                            TextInput::Proxy(*editor, field),
+                            field.value(editor.config),
+                        ));
+                        return;
+                    }
+                    PROXY_SAVE_ROW if k == K::Enter => {
+                        self.cfg.proxy = editor.config;
+                        self.config();
+                        self.notice = if std::env::var_os("MUSIC_UI_PROXY").is_some() {
+                            "Прокси сохранён · MUSIC_UI_PROXY имеет приоритет".into()
+                        } else {
+                            "Прокси сохранён · применяется при следующем запуске".into()
+                        };
+                        self.dialog = Some(Dialog::Settings);
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            },
+            Dialog::Settings => match k {
+                K::Up => self.setting = self.setting.saturating_sub(1),
+                K::Down => self.setting = (self.setting + 1).min(PROXY_SETTING),
+                K::Enter | K::Left | K::Right => match self.setting {
+                    0 => {
+                        self.dialog = Some(Dialog::Text(
+                            TextInput::DownloadDirectory,
+                            self.cfg.dir.display().to_string(),
+                        ));
+                        return;
+                    }
+                    1 => {
+                        self.cfg.format = if self.cfg.format == "original" {
+                            "mp3"
+                        } else {
+                            "original"
+                        }
+                        .into();
+                        self.config()
+                    }
+                    2 => {
+                        self.cfg.cover_mode = self.cfg.cover_mode.toggle();
+                        self.config()
+                    }
+                    5 => {
+                        self.dialog = Some(Dialog::AudioDevices(Vec::new(), 0));
+                        let _ = self.ipc.send(json!({"command":["get_property","audio-device-list"],"request_id":backend::AUDIO_DEVICES_REQUEST}));
+                        return;
+                    }
+                    PROXY_SETTING => {
+                        self.dialog = Some(Dialog::Proxy(ProxyEditor {
+                            config: self.cfg.proxy,
+                            selected: 0,
+                        }));
+                        return;
+                    }
+                    4 => {
+                        if k == K::Enter && !self.logging_in {
+                            if self.cfg.firefox {
+                                self.account_changed(false);
+                                self.notice = "Выбран гостевой режим".into();
+                            } else {
+                                self.logging_in = true;
+                                self.notice = "Проверяем аккаунт YouTube Music…".into();
+                                self.catalog.login();
+                            }
+                        }
+                    }
+                    _ => {
+                        let tx = self.tx.clone();
+                        thread::spawn(move || {
+                            let mut parts = vec![];
+                            for (n, arg) in [
+                                ("mpv", "--version"),
+                                ("yt-dlp", "--version"),
+                                ("ffmpeg", "-version"),
+                                ("deno", "--version"),
+                            ] {
+                                let s: String = std::process::Command::new(n)
+                                    .arg(arg)
+                                    .output()
+                                    .ok()
+                                    .filter(|o| o.status.success())
+                                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                                    .and_then(|s| {
+                                        s.lines().next().map(|x| x.chars().take(48).collect())
+                                    })
+                                    .unwrap_or("не найден".into());
+                                parts.push(format!("{n} · {s}"));
+                            }
+                            let ok = std::process::Command::new(catalog::python())
+                                .args(["-c", "import ytmusicapi, PIL"])
+                                .output()
+                                .is_ok_and(|o| o.status.success());
+                            parts.push(format!(
+                                "Каталог и обложки · {}",
+                                if ok {
+                                    "готовы"
+                                } else {
+                                    "проверьте requirements.txt"
+                                }
+                            ));
+                            let _ = tx.send(Event::Dependencies(parts.join("\n")));
+                        });
+                        self.dialog = Some(Dialog::Deps("Проверяем…".into()));
+                        return;
+                    }
+                },
+                _ => {}
+            },
+            _ => {
+                if k == K::Enter || k == K::Char('?') {
+                    return;
+                }
+            }
+        }
+        self.dialog = Some(d)
+    }
+
+    fn click_dialog(&mut self, action: DialogAction) {
+        let key = match action {
+            DialogAction::Dismiss => K::Esc,
+            DialogAction::Apply => K::Enter,
+            DialogAction::Row(index) => match self.dialog.as_mut() {
+                Some(Dialog::Settings) => {
+                    self.setting = index;
+                    K::Enter
+                }
+                Some(Dialog::Proxy(editor)) if index <= PROXY_SAVE_ROW => {
+                    editor.selected = index;
+                    K::Enter
+                }
+                Some(Dialog::AudioDevices(devices, selected)) if index < devices.len() => {
+                    *selected = index;
+                    K::Enter
+                }
+                Some(Dialog::Choose(_, selected, _)) if index < self.lib.lists.len() => {
+                    *selected = index;
+                    K::Char(' ')
+                }
+                _ => return,
+            },
+        };
+        self.dialog_key(key);
+    }
+
+    fn go_back(&mut self) {
+        if self.expanded {
+            self.activate(Control::Expand);
+        } else if let Some(page) = self.pages.pop() {
+            self.expanded = page.return_to_player;
+            self.focus = Control::List;
+            self.focus_is_fallback = false;
+        } else {
+            self.activate(Control::Tab(0));
+        }
+    }
+
+    fn focus_visible(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|(control, _, _)| *control == self.focus)
+    }
+
+    pub fn button_focused(&self, control: &Control) -> bool {
+        self.show_button_focus && self.focus == *control
+    }
+
+    pub fn dialog_row_focused(&self) -> bool {
+        self.show_button_focus
+    }
+
+    pub fn reconcile_focus(&mut self) -> bool {
+        if self.dialog.is_some() || self.focus_visible() {
+            return false;
+        }
+        let default = if self.focus == Control::List && self.tab == 1 && !self.expanded {
+            self.hits
+                .iter()
+                .find(|(control, _, _)| *control == Control::Search)
+        } else {
+            None
+        };
+        if let Some((control, _, _)) = default.or_else(|| self.hits.first()) {
+            self.focus = control.clone();
+            self.focus_is_fallback = true;
+            return true;
+        }
+        false
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let mut controls = Vec::new();
+        for (control, _, _) in &self.hits {
+            if !controls.contains(&control) {
+                controls.push(control);
+            }
+        }
+        if controls.is_empty() {
+            return;
+        }
+        let current = if self.focus_is_fallback {
+            None
+        } else {
+            controls.iter().position(|control| **control == self.focus)
+        };
+        let last = controls.len() - 1;
+        let next = match (current, forward) {
+            (Some(index), true) if index < last => index + 1,
+            (Some(index), false) if index > 0 => index - 1,
+            (_, true) => 0,
+            (_, false) => last,
+        };
+        self.focus = controls[next].clone();
+        self.show_button_focus = true;
+        self.focus_is_fallback = false;
+    }
+
+    fn navigate_list(&mut self, key: K) {
+        let index = self.index();
+        let fallback = if matches!(key, K::Down | K::Right) {
+            index + 1
+        } else {
+            index.saturating_sub(1)
+        };
+        self.focus = Control::List;
+        self.focus_is_fallback = false;
+        if self.expanded || !self.pages.is_empty() || !matches!(self.tab, 0 | 2) {
+            self.select(fallback);
+            return;
+        }
+        let cells = self.hits.iter().filter_map(|(control, area, index)| {
+            (*control == Control::List)
+                .then_some(index.map(|index| (index, area)))
+                .flatten()
+        });
+        let Some((_, origin)) = cells.clone().find(|(row, _)| *row == index) else {
+            self.select(fallback);
+            return;
+        };
+        let vertical = matches!(key, K::Up | K::Down);
+        let next = cells
+            .filter_map(|(row, area)| {
+                let dx =
+                    i32::from(area.x + area.width / 2) - i32::from(origin.x + origin.width / 2);
+                let dy = i32::from(area.y) - i32::from(origin.y);
+                let (primary, across) = if vertical { (dy, dx) } else { (dx, dy) };
+                let forward = matches!(key, K::Down | K::Right);
+                if primary == 0 || (primary > 0) != forward || (!vertical && across != 0) {
+                    return None;
+                }
+                Some(((primary.abs(), across.abs()), row))
+            })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, row)| row);
+        self.select(next.unwrap_or(fallback));
+    }
+
+    pub fn key(&mut self, k: KeyEvent) {
+        let code = k.code;
+        if code == K::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            self.quit = true;
+            return;
+        }
+        if self.dialog.is_some() {
+            if code == K::Char('u')
+                && k.modifiers.contains(KeyModifiers::CONTROL)
+                && let Some(Dialog::Text(TextInput::Proxy(..), value)) = self.dialog.as_mut()
+            {
+                value.clear();
+                return;
+            }
+            self.dialog_key(code);
+            return;
+        }
+        match code {
+            K::Char('+' | '=') => self.volume(5),
+            K::Char('-') => self.volume(-5),
+            K::Char('q') => self.quit = true,
+            K::Char('?') => self.dialog = Some(Dialog::Help),
+            K::Char(c @ '1'..='4') => self.activate(Control::Tab(c as usize - '1' as usize)),
+            K::Char('/') => {
+                self.activate(Control::Tab(1));
+                self.dialog = Some(Dialog::Text(TextInput::Search, self.query.clone()))
+            }
+            K::Char('p') => self.activate(Control::Expand),
+            K::Char('g') => {
+                self.cfg.cover_mode = self.cfg.cover_mode.toggle();
+                self.notice = format!("Обложки · {}", self.cfg.cover_mode.label());
+                self.config();
+            }
+            K::Char(' ') => self.toggle(),
+            K::Char('b') => self.prev(),
+            K::Char('n') => self.next(),
+            K::Char('w') => self.wave(),
+            K::Char('s') => self.activate(Control::Settings),
+            K::Char('f') if self.tab == 1 && !self.expanded => {
+                self.activate(Control::Filter((self.filter + 1) % FILTERS.len()))
+            }
+            K::Char('r') => {
+                self.retry_visible_art();
+                if let Some(page) = self.pages.last() {
+                    if let Some((target, _)) = page.request.clone() {
+                        let id = self.request(Target::Browse(target.clone()));
+                        let page = self.pages.last_mut().unwrap();
+                        page.busy = true;
+                        page.error.clear();
+                        page.request = Some((target, id));
+                    }
+                } else {
+                    match self.tab {
+                        0 => self.load_home(),
+                        1 => self.search(),
+                        2 => {
+                            if let Some(t) = self.selected()
+                                && t.kind == "local"
+                            {
+                                self.dialog = Some(Dialog::Text(
+                                    TextInput::RenamePlaylist { original: t.id },
+                                    t.title,
+                                ))
+                            }
+                        }
+                        3 => self.retry_job(),
+                        _ => {}
+                    }
+                }
+            }
+            K::Char('c') if self.tab == 2 && !self.expanded && self.pages.is_empty() => {
+                self.activate(Control::Create)
+            }
+            K::Char('e') => {
+                if let Some(t) = self.selected()
+                    && t.kind == "song"
+                {
+                    self.lib.enqueue(t);
+                    self.notice = "Добавлено в очередь".into();
+                    self.save()
+                }
+            }
+            K::Char('d') => self.activate(Control::Download),
+            K::Char('l') => self.activate(Control::Like),
+            K::Char('u') => self.activate(Control::Dislike),
+            K::Char('a') => self.activate(Control::Add),
+            K::Delete | K::Char('x') => {
+                let n = self.index();
+                if self.expanded && n < self.lib.queue.len() {
+                    self.lib.queue.remove(n);
+                } else if let Some(p) = self.pages.last()
+                    && p.item.kind == "local"
+                {
+                    if let Some(v) = self.lib.lists.get_mut(&p.item.id)
+                        && n < v.len()
+                    {
+                        v.remove(n);
+                    }
+                } else if self.tab == 3 && self.pages.is_empty() {
+                    if let Some((i, s, _)) = &self.worker
+                        && *i == n
+                    {
+                        s.store(true, Ordering::Relaxed)
+                    } else if let Some(j) = self.lib.jobs.get_mut(n)
+                        && j.status == "Ожидает"
+                    {
+                        j.status = "Отменено".into()
+                    }
+                }
+                self.select(n);
+                self.save()
+            }
+            K::Char('K' | 'J') if self.expanded => {
+                let n = self.qpos;
+                let to = if code == K::Char('K') {
+                    n.saturating_sub(1)
+                } else {
+                    n + 1
+                };
+                if to < self.lib.queue.len() && n < self.lib.queue.len() {
+                    self.lib.queue.swap(n, to);
+                    self.qpos = to;
+                    self.save()
+                }
+            }
+            K::Tab | K::BackTab => self.cycle_focus(code == K::Tab),
+            K::Up | K::Down | K::Left | K::Right if self.focus_visible() => {
+                self.show_button_focus = true;
+                self.focus_is_fallback = false;
+                if self.focus == Control::Seek && matches!(code, K::Left | K::Right) {
+                    self.command(json!([
+                        "seek",
+                        if code == K::Left { -10 } else { 10 },
+                        "relative"
+                    ]))
+                } else {
+                    if let Control::HomeShelf(index) = self.focus
+                        && matches!(code, K::Up | K::Down)
+                    {
+                        let last = self.home_titles().len().saturating_sub(1);
+                        self.focus = Control::HomeShelf(if code == K::Up {
+                            index.saturating_sub(1)
+                        } else {
+                            (index + 1).min(last)
+                        });
+                    } else if self.focus == Control::Volume && matches!(code, K::Left | K::Right) {
+                        self.volume(if code == K::Left { -5 } else { 5 });
+                    } else {
+                        self.navigate_list(code);
+                    }
+                }
+            }
+            K::Enter if self.focus_visible() => self.activate(self.focus.clone()),
+            K::Char('i') if self.tab == 2 => self.refresh_account_playlists(),
+            K::Esc => self.go_back(),
+            _ => {}
+        }
+    }
+    pub fn click(&mut self, x: u16, y: u16) {
+        if self.dialog.is_some() {
+            if let Some(&(action, _)) = self
+                .dialog_hits
+                .iter()
+                .find(|(_, area)| area.contains((x, y).into()))
+            {
+                self.click_dialog(action);
+                self.show_button_focus = false;
+            }
+            return;
+        }
+        if let Some((c, r, n)) = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(_, r, _)| r.contains((x, y).into()))
+            .cloned()
+        {
+            if let Some(n) = n {
+                self.select(n)
+            }
+            if c == Control::Seek && r.width > 1 {
+                self.command(json!([
+                    "seek",
+                    100. * (x - r.x) as f64 / (r.width - 1) as f64,
+                    "absolute-percent"
+                ]))
+            }
+            if c == Control::Volume && r.width > 1 {
+                self.set_volume((((x - r.x) as u32 * 100) / u32::from(r.width - 1)) as u8);
+            }
+            self.activate(c)
+        }
+    }
+
+    pub fn drag_volume(&mut self, x: u16, y: u16) {
+        if self.dialog.is_none()
+            && self.hits.iter().any(|(control, area, _)| {
+                *control == Control::Volume && area.contains((x, y).into())
+            })
+        {
+            self.click(x, y);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::sync::mpsc;
+    fn app() -> App {
+        App::new(
+            Library::default(),
+            Config::default(),
+            mpsc::channel().0,
+            mpsc::channel().0,
+            mpsc::channel().0,
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+    fn key(a: &mut App, c: char) {
+        a.key(KeyEvent::from(K::Char(c)))
+    }
+    #[test]
+    fn volume_limits_and_legacy_settings() {
+        let legacy: Config =
+            serde_json::from_value(json!({"dir":"/tmp","format":"original","ascii":true})).unwrap();
+        assert_eq!(legacy.volume, 100);
+        assert!(!legacy.firefox);
+        let mut a = app();
+        let (ipc, commands) = mpsc::channel();
+        a.ipc = ipc;
+        key(&mut a, '-');
+        assert_eq!(a.cfg.volume, 95);
+        assert_eq!(
+            commands.recv().unwrap()["command"],
+            json!(["set_property", "volume", 95])
+        );
+        a.playing = true;
+        key(&mut a, '=');
+        assert_eq!(
+            commands.recv().unwrap()["command"],
+            json!(["set_property", "volume", 100])
+        );
+        a.cfg.volume = 2;
+        key(&mut a, '-');
+        assert_eq!(a.cfg.volume, 0);
+        a.dialog = Some(Dialog::Text(TextInput::Search, String::new()));
+        key(&mut a, '+');
+        assert_eq!(a.cfg.volume, 0);
+    }
+    #[test]
+    fn ignores_delayed_results_for_duplicate_positions_and_old_attempts() {
+        let mut a = app();
+        let (ipc, commands) = mpsc::channel();
+        a.ipc = ipc;
+        let track = Item::group("song", "abcdefghijk", "Same track");
+        let first = a.lib.entry(track.clone());
+        let second = a.lib.entry(track);
+        assert_ne!(first.entry_id, second.entry_id);
+        let old = a.begin_playback_request(first.entry_id);
+        let current = a.begin_playback_request(second.entry_id);
+        a.lib.current_entry_id = Some(second.entry_id);
+        a.pending = true;
+        let file = || Ok(backend::Source::File("/tmp/fixture.wav".into()));
+        assert!(!a.event(Event::Source(old, file())));
+        assert!(!a.event(Event::Source(
+            PlaybackRequest {
+                serial: current.serial,
+                entry_id: first.entry_id,
+            },
+            file()
+        )));
+        assert!(commands.try_recv().is_err());
+        assert!(a.event(Event::Source(current, file())));
+        assert_eq!(
+            commands
+                .try_iter()
+                .filter(|cmd| cmd["command"][0] == "loadfile")
+                .count(),
+            1
+        );
+        assert!(a.event(Event::Audio(
+            json!({"request_id":current.serial,"error":"success","data":{"playlist_entry_id":20}})
+        )));
+        assert!(!a.event(Event::Audio(
+            json!({"request_id":old.serial,"error":"success","data":{"playlist_entry_id":19}})
+        )));
+        assert_eq!(a.entry, Some(20));
+        let retry = a.begin_playback_request(second.entry_id);
+        assert!(!a.event(Event::Source(current, file())));
+        assert_eq!(a.playback_serial.load(Ordering::Acquire), retry.serial);
+    }
+
+    #[test]
+    fn browse_responses_stay_with_their_page_and_request() {
+        let mut a = app();
+        let artist = BrowseTarget::Artist("UCexample".into());
+        let album = BrowseTarget::Album("MPREexample".into());
+        let artist_id = 1;
+        let album_id = 2;
+        a.pages = [
+            (
+                Item::group("artist", "UCexample", "Artist"),
+                artist.clone(),
+                artist_id,
+            ),
+            (
+                Item::group("album", "MPREexample", "Album"),
+                album.clone(),
+                album_id,
+            ),
+        ]
+        .into_iter()
+        .map(|(item, target, id)| Page {
+            item,
+            request: Some((target, id)),
+            rows: Vec::new(),
+            pos: 0,
+            busy: true,
+            error: String::new(),
+            return_to_player: false,
+        })
+        .collect();
+        let response = |id, target| {
+            Event::Catalog(CatalogResponse {
+                id,
+                target: Target::Browse(target),
+                result: Ok(Vec::new()),
+            })
+        };
+        assert!(!a.event(response(album_id, artist.clone())));
+        assert!(a.pages[1].busy);
+        assert!(a.event(response(artist_id, artist)));
+        assert!(!a.pages[0].busy);
+        assert!(a.pages[1].busy);
+        a.key(KeyEvent::from(K::Esc));
+        assert!(!a.event(response(album_id, album)));
+        assert_eq!(a.pages[0].item.title, "Artist");
+    }
+
+    #[test]
+    fn queue_reorder_preserves_entry_ids() {
+        let mut a = app();
+        a.lib.enqueue(Item::group("song", "first", "First"));
+        a.lib.enqueue(Item::group("song", "second", "Second"));
+        let second = a.lib.queue[1].entry_id;
+        a.expanded = true;
+        key(&mut a, 'J');
+        assert_eq!(a.lib.queue[0].entry_id, second);
+        key(&mut a, 'x');
+        assert_eq!(a.lib.queue[0].entry_id, second);
+    }
+
+    #[test]
+    fn reactions_playlists_and_sqlite() -> anyhow::Result<()> {
+        let mut a = app();
+        let t = Item::group("song", "T", "Песня");
+        a.lib.current = Some(t.clone());
+        a.expanded = true;
+        key(&mut a, 'l');
+        key(&mut a, 'u');
+        assert_eq!(a.lib.reactions["T"].0, -1);
+        key(&mut a, 'u');
+        assert!(a.lib.reactions.is_empty());
+        key(&mut a, 'l');
+        a.lib.lists.insert("A".into(), vec![]);
+        a.lib.lists.insert("B".into(), vec![]);
+        for _ in 0..2 {
+            key(&mut a, 'a');
+            key(&mut a, ' ');
+            a.key(KeyEvent::from(K::Down));
+            key(&mut a, ' ');
+            a.key(KeyEvent::from(K::Enter));
+        }
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path().into())?;
+        db.save(&a.lib)?;
+        drop(db);
+        let saved = Store::open(dir.path().into())?.load()?;
+        assert_eq!(saved.lists["A"], vec![t.clone()]);
+        assert_eq!(saved.lists["B"], vec![t]);
+        assert_eq!(saved.reactions["T"].0, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_playlist_keeps_its_target_and_tracks() -> anyhow::Result<()> {
+        let mut a = app();
+        let track_a = Item::group("song", "first", "First");
+        let track_b = Item::group("song", "second", "Second");
+        a.lib.lists.insert("A".into(), vec![track_a.clone()]);
+        a.lib.lists.insert("B".into(), vec![track_b.clone()]);
+        a.lib.recent_playlists = vec![
+            Item::group("local", "A", "A"),
+            Item::group("playlist", "A", "Remote A"),
+        ];
+        a.activate(Control::Tab(2));
+        a.select(2);
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_owned())?;
+        store.save(&a.lib)?;
+        let (writer, thread) = backend::writer(store, a.tx.clone());
+        a.store = writer;
+
+        key(&mut a, 'r');
+        a.scroll(true);
+        assert_eq!(a.selected().unwrap().id, "A");
+        // A selection change from any source must still leave the dialog bound to A.
+        a.select(3);
+        assert_eq!(a.selected().unwrap().id, "B");
+        a.key(KeyEvent::from(K::Backspace));
+        key(&mut a, 'R');
+        a.key(KeyEvent::from(K::Enter));
+        assert!(a.dialog.is_none());
+        assert_eq!(a.selected().unwrap().id, "R");
+        drop(a);
+        thread.join().unwrap();
+
+        let saved = Store::open(directory.path().to_owned())?.load()?;
+        assert!(!saved.lists.contains_key("A"));
+        assert_eq!(saved.lists["R"], vec![track_a]);
+        assert_eq!(saved.lists["B"], vec![track_b]);
+        assert_eq!(saved.recent_playlists[0], Item::group("local", "R", "R"));
+        assert_eq!(
+            saved.recent_playlists[1],
+            Item::group("playlist", "A", "Remote A")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rename_playlist_never_writes_when_cancelled_unchanged_or_missing() {
+        let mut a = app();
+        let (writer, writes) = mpsc::channel();
+        a.store = writer;
+        a.lib.lists.insert("A".into(), Vec::new());
+        a.lib.lists.insert("B".into(), Vec::new());
+        a.activate(Control::Tab(2));
+        a.select(2);
+
+        key(&mut a, 'r');
+        a.key(KeyEvent::from(K::Enter));
+        assert!(a.dialog.is_none());
+        key(&mut a, 'r');
+        a.key(KeyEvent::from(K::Backspace));
+        key(&mut a, 'B');
+        a.key(KeyEvent::from(K::Enter));
+        assert!(a.dialog.is_some());
+        assert_eq!(a.notice, "Такой плейлист уже есть");
+        a.key(KeyEvent::from(K::Esc));
+        assert!(a.dialog.is_none());
+        assert!(a.lib.lists.contains_key("A"));
+        assert!(writes.try_recv().is_err());
+
+        key(&mut a, 'r');
+        a.lib.lists.remove("A");
+        a.key(KeyEvent::from(K::Backspace));
+        key(&mut a, 'R');
+        a.key(KeyEvent::from(K::Enter));
+        assert!(a.dialog.is_none());
+        assert_eq!(a.notice, "Плейлист больше не существует");
+        assert_eq!(
+            a.lib.lists.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["B"]
+        );
+        assert!(writes.try_recv().is_err());
+    }
+
+    #[test]
+    fn artwork_retries_visible_failures_with_backoff_and_no_duplicates() {
+        let mut a = app();
+        let url = "https://example.test/cover.png";
+        let hidden = "https://example.test/hidden.png";
+        a.fetching.insert(url.into());
+        a.art(url);
+        a.art(url);
+        assert_eq!(a.fetching.len(), 1);
+        assert!(a.event(Event::Art(url.into(), None)));
+        assert!(!a.event(Event::Art(url.into(), None)));
+        let now = Instant::now();
+        assert!(!a.art_retry_due(now));
+        assert!(a.art_retry_due(now + Duration::from_secs(1)));
+
+        a.fetching.insert(url.into());
+        assert!(!a.art_retry_due(now + Duration::from_secs(1)));
+        assert!(a.event(Event::Art(url.into(), None)));
+        let now = Instant::now();
+        assert!(!a.art_retry_due(now + Duration::from_secs(1)));
+        assert!(a.art_retry_due(now + Duration::from_secs(3)));
+
+        a.fetching.insert(url.into());
+        assert!(a.event(Event::Art(url.into(), None)));
+        assert!(!a.art_retry_due(Instant::now() + Duration::from_secs(60)));
+        a.art_retries.entry(hidden.into()).or_default().failed(now);
+        a.tab = 2;
+        key(&mut a, 'r');
+        assert!(!a.art_retries.contains_key(url));
+        assert!(a.art_retries.contains_key(hidden));
+    }
+
+    #[test]
+    fn only_large_player_cover_uses_pixelation_and_modal_preserves_hd() -> anyhow::Result<()> {
+        use crate::graphics::Image;
+        let mut a = app();
+        let cover = "https://example.test/cover.png";
+        let mut track = Item::group("song", "fixture", "Test");
+        track.cover = cover.into();
+        a.lib.current = Some(track.clone());
+        a.lib.enqueue(track);
+        a.arts.insert(
+            cover.into(),
+            Artwork {
+                thumbnail: ArtworkImage {
+                    png: "aA==".into(),
+                    pixel_png: "aQ==".into(),
+                    pixels: vec![[10, 20, 30]; Artwork::SIZE * Artwork::SIZE],
+                },
+                fit: None,
+            },
+        );
+        a.native_art = true;
+        a.expanded = true;
+        a.cfg.cover_mode = CoverMode::Pixel;
+        let mut term = Terminal::new(TestBackend::new(120, 36))?;
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        assert_eq!(
+            a.art_placements
+                .iter()
+                .filter(|placement| matches!(
+                    placement.image,
+                    Image::Cover {
+                        pixelated: true,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(
+            a.art_placements
+                .iter()
+                .filter(|placement| matches!(
+                    placement.image,
+                    Image::Cover {
+                        pixelated: false,
+                        ..
+                    }
+                ))
+                .count()
+                >= 3
+        );
+
+        a.cfg.cover_mode = CoverMode::Hd;
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        let covers = a
+            .art_placements
+            .iter()
+            .filter(|p| p.cover_url().is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        a.dialog = Some(Dialog::Settings);
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        let behind = a
+            .art_placements
+            .iter()
+            .filter(|p| p.cover_url().is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(covers == behind);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_layout_preserves_seek_and_transport() -> anyhow::Result<()> {
+        for (w, h) in [(120, 36), (80, 24)] {
+            let mut a = app();
+            let (tx, rx) = mpsc::channel();
+            a.ipc = tx;
+            a.playing = true;
+            let mut term = Terminal::new(TestBackend::new(w, h))?;
+            for _ in 0..2 {
+                term.draw(|f| crate::ui::draw(f, &mut a))?;
+                let seek = a
+                    .hits
+                    .iter()
+                    .find(|(c, _, _)| *c == Control::Seek)
+                    .unwrap()
+                    .1;
+                assert!(seek.width > 8 && seek.right() <= w && seek.bottom() <= h);
+                key(&mut a, 'p');
+                assert!(a.playing);
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        Ok(())
+    }
+
+    fn click_dialog_action(a: &mut App, action: DialogAction) {
+        let area = a
+            .dialog_hits
+            .iter()
+            .find(|(hit, _)| *hit == action)
+            .unwrap()
+            .1;
+        a.click(area.x, area.y);
+    }
+
+    #[test]
+    fn proxy_settings_validate_and_save_only_after_confirmation() -> anyhow::Result<()> {
+        let mut a = app();
+        let (writer, writes) = mpsc::channel();
+        a.store = writer;
+        let mut term = Terminal::new(TestBackend::new(46, 15))?;
+        let click_row =
+            |term: &mut Terminal<TestBackend>, a: &mut App, row| -> anyhow::Result<()> {
+                term.draw(|frame| crate::ui::draw(frame, a))?;
+                click_dialog_action(a, DialogAction::Row(row));
+                Ok(())
+            };
+        let enter = KeyEvent::from(K::Enter);
+        let edit = |a: &mut App, value: &str| {
+            a.key(KeyEvent::new(K::Char('u'), KeyModifiers::CONTROL));
+            for c in value.chars() {
+                key(a, c);
+            }
+            a.key(enter);
+        };
+        key(&mut a, 's');
+        click_row(&mut term, &mut a, PROXY_SETTING)?;
+        a.key(enter);
+        a.key(KeyEvent::from(K::Esc));
+        assert!(matches!(a.dialog, Some(Dialog::Settings)));
+        assert_eq!(a.cfg.proxy, ProxyConfig::default());
+        assert!(writes.try_recv().is_err());
+
+        click_row(&mut term, &mut a, PROXY_SETTING)?;
+        a.key(enter);
+        a.key(KeyEvent::from(K::Down));
+        a.key(KeyEvent::from(K::Left));
+        click_row(&mut term, &mut a, 2)?;
+        edit(&mut a, "https://127.0.0.1");
+        assert!(matches!(
+            a.dialog,
+            Some(Dialog::Text(TextInput::Proxy(..), _))
+        ));
+        assert!(a.notice.contains("IPv4 или IPv6"));
+        edit(&mut a, "[::1]");
+        click_row(&mut term, &mut a, 3)?;
+        for port in ["0", "65536"] {
+            edit(&mut a, port);
+            assert!(matches!(
+                a.dialog,
+                Some(Dialog::Text(TextInput::Proxy(..), _))
+            ));
+            assert!(a.notice.contains("от 1 до 65535"));
+        }
+        edit(&mut a, "2080");
+        assert!(a.cfg.proxy.url().is_none());
+        assert!(writes.try_recv().is_err());
+        click_row(&mut term, &mut a, PROXY_SAVE_ROW)?;
+        assert!(matches!(a.dialog, Some(Dialog::Settings)));
+        assert_eq!(a.cfg.proxy.url().as_deref(), Some("socks5h://[::1]:2080"));
+        let WriteOp::Config(saved) = writes.try_recv()? else {
+            panic!("ожидалась запись настроек");
+        };
+        let restored: Config = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+        assert_eq!(restored.proxy, a.cfg.proxy);
+        assert!(writes.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn settings_and_audio_dialog_accept_clicks_and_hold_the_wheel() -> anyhow::Result<()> {
+        let mut a = app();
+        let (ipc, commands) = mpsc::channel();
+        a.ipc = ipc;
+        a.cfg.dir = PathBuf::from("/download-directory".repeat(10));
+        a.expanded = true;
+        a.lib.enqueue(Item::group("song", "a", "Track A"));
+        a.lib.enqueue(Item::group("song", "b", "Track B"));
+        a.activate(Control::Settings);
+        a.scroll(true);
+        assert_eq!((a.setting, a.qpos), (1, 0));
+
+        let initial = a.cfg.cover_mode;
+        let mut term = Terminal::new(TestBackend::new(80, 24))?;
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        click_dialog_action(&mut a, DialogAction::Row(2));
+        assert_eq!(a.cfg.cover_mode, initial.toggle());
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        click_dialog_action(&mut a, DialogAction::Row(5));
+        assert_eq!(
+            commands.try_recv()?["request_id"],
+            backend::AUDIO_DEVICES_REQUEST
+        );
+        assert!(matches!(a.dialog, Some(Dialog::AudioDevices(..))));
+
+        a.dialog = Some(Dialog::AudioDevices(
+            vec![
+                AudioDevice {
+                    name: "auto".into(),
+                    description: "Auto".into(),
+                },
+                AudioDevice {
+                    name: "fixture".into(),
+                    description: "Fixture output".into(),
+                },
+            ],
+            0,
+        ));
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        click_dialog_action(&mut a, DialogAction::Row(1));
+        assert_eq!(
+            commands.try_recv()?["command"],
+            json!(["set_property", "audio-device", "fixture"])
+        );
+        assert_eq!(a.cfg.audio_device, "fixture");
+        assert!(matches!(a.dialog, Some(Dialog::Settings)));
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        click_dialog_action(&mut a, DialogAction::Dismiss);
+        assert!(a.dialog.is_none());
+        assert_eq!(a.qpos, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn playlist_picker_can_toggle_and_confirm_with_mouse_only() -> anyhow::Result<()> {
+        let mut a = app();
+        let track = Item::group("song", "a", "Track A");
+        a.lib.current = Some(track.clone());
+        a.lib.lists.insert("A".into(), Vec::new());
+        a.lib.lists.insert("B".into(), Vec::new());
+        a.activate(Control::Add);
+        let mut term = Terminal::new(TestBackend::new(46, 15))?;
+        for action in [
+            DialogAction::Row(0),
+            DialogAction::Row(1),
+            DialogAction::Row(0),
+            DialogAction::Apply,
+        ] {
+            term.draw(|f| crate::ui::draw(f, &mut a))?;
+            click_dialog_action(&mut a, action);
+        }
+        assert!(a.dialog.is_none());
+        assert!(a.lib.lists["A"].is_empty());
+        assert_eq!(a.lib.lists["B"], vec![track]);
+        Ok(())
+    }
+
+    #[test]
+    fn resize_repairs_focus_and_collection_back_is_clickable() -> anyhow::Result<()> {
+        let mut a = app();
+        a.tab = 2;
+        a.lib
+            .lists
+            .insert("A".into(), vec![Item::group("song", "a", "Track A")]);
+        a.open(Item::group("local", "A", "A"), None);
+        a.focus = Control::PlayAll;
+        let mut term = Terminal::new(TestBackend::new(80, 24))?;
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        assert_eq!(a.focus, Control::PlayAll);
+
+        term.backend_mut().resize(40, 14);
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        a.key(KeyEvent::from(K::Enter));
+        assert!(a.lib.current.is_none());
+        assert!(a.dialog.is_none());
+
+        term.backend_mut().resize(46, 15);
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        let first = a.hits.first().unwrap().0.clone();
+        assert_eq!(a.focus, first);
+        assert!(
+            !a.hits
+                .iter()
+                .any(|(control, _, _)| *control == Control::PlayAll)
+        );
+        a.key(KeyEvent::from(K::Tab));
+        assert_eq!(a.focus, first);
+        a.key(KeyEvent::from(K::Tab));
+        assert_eq!(a.focus, Control::Wave);
+
+        a.focus = Control::PlayAll;
+        term.draw(|f| crate::ui::draw(f, &mut a))?;
+        a.key(KeyEvent::from(K::BackTab));
+        assert_eq!(a.focus, Control::Volume);
+
+        let back = a
+            .hits
+            .iter()
+            .find(|(control, _, _)| *control == Control::Back)
+            .unwrap()
+            .1;
+        a.click(back.x, back.y);
+        assert!(a.pages.is_empty());
+        assert_eq!(a.tab, 2);
+        Ok(())
+    }
+}
