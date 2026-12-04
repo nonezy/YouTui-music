@@ -38,9 +38,9 @@ PATH="$PWD/.venv/bin:$PATH" cargo run --release --locked
 
 SQLite is bundled with the build. The catalog uses the Python interpreter in `.venv`. To run the binary with another environment, set `MUSIC_UI_PYTHON` to the absolute path of that environment's Python interpreter.
 
-### Violet preview
+### Violet player
 
-On the `codex/violet-player` branch, press `p` to open the redesigned player with a large play button, a separate seek bar, and the queue. When space permits, an audio spectrum appears below the cover. The spectrum requires `pw-dump` and a CAVA build with PipeWire support. It reads the audio stream from the mpv process started by the player.
+Press `p` to open the player with a large play button, a separate seek bar, and the queue. When space permits, an audio spectrum appears below the cover. The spectrum requires `pw-dump` and a CAVA build with PipeWire support. It reads the audio stream from the mpv process started by the player.
 
 After setting up `.venv`, run `./preview-violet.sh`. It builds the current branch and opens it with its own library, settings, and cache under `${XDG_STATE_HOME:-$HOME/.local/state}/youtui-violet-preview`.
 
