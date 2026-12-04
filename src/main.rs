@@ -5,6 +5,7 @@ mod graphics;
 mod icons;
 mod model;
 mod session;
+mod spectrum;
 mod ui;
 mod updates;
 use anyhow::{Context, Result};
@@ -125,6 +126,7 @@ fn main() -> Result<()> {
     a.refresh_account_playlists();
     a.pump();
     a.check_updates();
+    let mut spectrum = spectrum::Spectrum::new();
     let outcome = (|| -> Result<()> {
         let mut dirty = true;
         while !a.quit && !interrupted.load(Ordering::Relaxed) && io::stdout().is_terminal() {
@@ -134,6 +136,19 @@ fn main() -> Result<()> {
             let now = Instant::now();
             a.run_playback_retry(now);
             dirty |= a.art_retry_due(now);
+            let source = a.spectrum_source();
+            spectrum.update(source);
+            let levels = if source.is_some() {
+                spectrum.levels()
+            } else {
+                Some([0; spectrum::BARS])
+            };
+            if let Some(levels) = levels
+                && a.spectrum != levels
+            {
+                a.spectrum = levels;
+                dirty = true;
+            }
             if dirty {
                 term.draw(|f| ui::draw(f, &mut a))?;
                 graphics.sync(io::stdout().lock(), &a.art_placements, &a.arts, a.cell_size)?;
@@ -166,6 +181,7 @@ fn main() -> Result<()> {
         }
         Ok(())
     })();
+    drop(spectrum);
     // Ratatui 0.29 writes to stderr on cursor-restore failure. After a
     // hangup stderr may be the same dead PTY, so skip that destructor at exit.
     let disconnected = !io::stdout().is_terminal();

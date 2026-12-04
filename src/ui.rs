@@ -11,17 +11,21 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 use std::borrow::Cow;
 
-const BG: Color = Color::Rgb(14, 12, 18);
-const PANEL: Color = Color::Rgb(25, 21, 33);
-const RAISED: Color = Color::Rgb(41, 31, 54);
-const TEXT: Color = Color::Rgb(242, 235, 247);
-const MUTED: Color = Color::Rgb(167, 153, 180);
-const ACC: Color = Color::Rgb(207, 166, 255);
-const EDGE: Color = Color::Rgb(70, 53, 86);
+mod placeholder;
+mod spectrum;
+
+const BG: Color = Color::Rgb(13, 11, 22);
+const PANEL: Color = Color::Rgb(26, 21, 39);
+const RAISED: Color = Color::Rgb(51, 38, 75);
+const TEXT: Color = Color::Rgb(238, 234, 247);
+const MUTED: Color = Color::Rgb(166, 161, 186);
+const ACC: Color = Color::Rgb(189, 153, 255);
+const EDGE: Color = Color::Rgb(65, 53, 83);
+const PLAYBACK: Color = Color::Rgb(122, 213, 229);
 const ICON_LABEL_INSET: u16 = 4;
 const ICON_BUTTON_END: u16 = 1;
 
@@ -140,6 +144,18 @@ fn icon_button(
     label: &str,
     state: IconState,
 ) {
+    icon_button_on(f, a, control, area, icon, label, (state, BG));
+}
+
+fn icon_button_on(
+    f: &mut Frame,
+    a: &mut App,
+    control: Control,
+    area: Rect,
+    icon: Icon,
+    label: &str,
+    (state, base): (IconState, Color),
+) {
     let area = area.intersection(f.area());
     if area.width < ICON_LABEL_INSET || area.is_empty() {
         return;
@@ -147,7 +163,7 @@ fn icon_button(
     let enabled = state != IconState::Disabled;
     let focused = enabled && a.button_focused(&control);
     let icon_area = r(area.x + 1, area.y, 2, 1);
-    let background = if focused { ACC } else { BG };
+    let background = if focused { ACC } else { base };
     let (foreground, tone) = match (focused, state) {
         (true, _) => (BG, IconTone::Focused),
         (_, IconState::Selected) => (ACC, IconTone::Selected),
@@ -198,14 +214,14 @@ fn artist_button(f: &mut Frame, a: &mut App, area: Rect, artist: &str, color: Co
     }
     let label = label_with_suffix(artist, " ›", area.width);
     let width = Line::raw(&label).width() as u16;
-    button(
-        f,
-        a,
-        Control::Artist,
-        r(area.x, area.y, width, 1),
-        &label,
-        color,
-    );
+    let area = r(area.x, area.y, width, 1);
+    let (foreground, background) = if a.button_focused(&Control::Artist) {
+        (BG, ACC)
+    } else {
+        (MUTED, color)
+    };
+    write(f, area, &label, foreground, background);
+    a.hits.push((Control::Artist, area, None));
 }
 
 fn line(f: &mut Frame, area: Rect, color: Color) {
@@ -263,6 +279,10 @@ fn cover_art(
             },
             area,
         });
+        return;
+    }
+    if cover.is_none() && fitted {
+        placeholder::draw(f, area);
         return;
     }
     let seed = item.map_or(0, |item| {
@@ -375,6 +395,7 @@ fn draw_base(f: &mut Frame, a: &mut App) {
     a.dialog_hits.clear();
     a.art_placements.clear();
     a.visible_art.clear();
+    a.spectrum_visible = false;
     fill(f, area, BG);
     if w < 46 || h < 15 {
         text(
@@ -448,9 +469,20 @@ fn draw_base(f: &mut Frame, a: &mut App) {
         }
     }
 
-    let bottom = h - if h >= 20 { 6 } else { 5 };
-    let top = if a.expanded { 4 } else { 5 };
-    let body = r(2, top, w - 4, bottom.saturating_sub(top + 1));
+    let bottom = if a.expanded {
+        h - 2
+    } else {
+        h - if h >= 20 { 6 } else { 5 }
+    };
+    let top = if a.expanded && h <= 17 {
+        3
+    } else if a.expanded {
+        4
+    } else {
+        5
+    };
+    let gap = u16::from(!a.expanded || h > 17);
+    let body = r(2, top, w - 4, bottom.saturating_sub(top + gap));
     if a.expanded {
         player_view(f, a, body);
     } else if !a.pages.is_empty() || a.tab == 3 {
@@ -474,6 +506,11 @@ fn draw_base(f: &mut Frame, a: &mut App) {
             a.t("s Настройки", "s Settings")
         );
         &update_message
+    } else if w < 58 {
+        a.t(
+            "? Помощь · Tab Фокус · q Выход",
+            "? Help · Tab Focus · q Quit",
+        )
     } else {
         a.t(
             "? Справка   Tab Фокус   g Обложки   q Выход",
@@ -1169,132 +1206,285 @@ fn collection_view(f: &mut Frame, a: &mut App, body: Rect) {
 const ACTION_WIDTH: u16 = 14;
 const ACTION_GAP: u16 = 2;
 const ACTION_COUNT: u16 = 4;
-const ACTION_ROW_WIDTH: u16 = ACTION_WIDTH * ACTION_COUNT + ACTION_GAP * (ACTION_COUNT - 1);
 
 fn player_view(f: &mut Frame, a: &mut App, body: Rect) {
-    if body.height < 4 {
-        return;
-    }
-    let current = a.lib.current.clone();
-    let split = body.width >= 68 && body.height >= 12;
-    let (left, queue, actions) = if split {
-        let width = (u32::from(body.width) * 52 / 100) as u16;
-        // Leave enough room for both the labelled controls and a readable queue.
-        let width = if body.width >= 100 {
-            width.max(ACTION_ROW_WIDTH)
-        } else {
-            width
-        };
-        let actions_span_body = width < ACTION_ROW_WIDTH;
-        let height = body.height - u16::from(actions_span_body);
+    let width = body.width.min(146);
+    let body = r(
+        body.x + (body.width - width) / 2,
+        body.y,
+        width,
+        body.height,
+    );
+    let side_by_side = body.width >= 70 && body.height >= 14;
+    let (cover, mut content) = if side_by_side {
+        let cover_width = body.width * 41 / 100;
         (
-            r(body.x, body.y, width, height),
-            r(body.x + width + 3, body.y, body.width - width - 3, height),
+            Some(r(body.x, body.y, cover_width, body.height)),
+            r(
+                body.x + cover_width + 2,
+                body.y,
+                body.width - cover_width - 2,
+                body.height,
+            ),
+        )
+    } else if body.height >= 23 {
+        let cover_height = (body.height - 14).min(16);
+        (
+            Some(r(body.x, body.y, body.width, cover_height)),
             r(
                 body.x,
-                body.bottom() - 1,
-                if actions_span_body { body.width } else { width },
-                1,
+                body.y + cover_height + 1,
+                body.width,
+                body.height - cover_height - 1,
             ),
         )
     } else {
-        (
-            r(body.x, body.bottom() - 1, body.width, 1),
-            r(body.x, body.y, body.width, body.height - 1),
-            r(body.x, body.bottom() - 1, body.width, 1),
-        )
+        (None, body)
     };
-    if split {
-        let cover =
+    let current = a.lib.current.clone();
+    if let Some(area) = cover {
+        let mut image =
             a.cell_size
-                .square(r(left.x, left.y, left.width, left.height.saturating_sub(2)));
+                .square(r(area.x + 1, area.y + 1, area.width - 2, area.height - 2));
+        image.y = area.y + 1;
+        let frame = r(image.x - 1, image.y - 1, image.width + 2, image.height + 2);
+        player_panel(f, frame);
+        if side_by_side {
+            let mut left_height = frame.height;
+            if let Some(chart) = spectrum::below(frame, area.bottom()) {
+                let levels = if a.playing && !a.paused {
+                    &a.spectrum
+                } else {
+                    &[0; crate::spectrum::BARS]
+                };
+                spectrum::draw(f, chart, levels);
+                a.spectrum_visible = true;
+                left_height = chart.bottom() - area.y;
+            }
+            let rows = a.lib.queue.len().min(usize::from(content.height)) as u16;
+            let panel_height = 14 + (2 * rows).max(1);
+            content.height = content.height.min(panel_height.max(left_height));
+        }
         cover_art(
             f,
             a,
-            cover,
+            image,
             current.as_ref(),
             a.cfg.cover_mode == CoverMode::Pixel,
             true,
         );
-        fill(f, r(left.right() + 1, body.y, 1, left.height), EDGE);
     }
-    let panel_height = if queue.height >= 9 { 4 } else { 2 };
-    fill(f, r(queue.x, queue.y, queue.width, panel_height), PANEL);
-    let meta_x = if panel_height >= 4 && queue.width >= 20 {
-        art(f, a, r(queue.x + 1, queue.y, 8, 4), current.as_ref());
-        queue.x + 11
+
+    let roomy = content.height >= 12;
+    let inside = if roomy {
+        player_panel(f, content);
+        r(
+            content.x + 2,
+            content.y + 1,
+            content.width - 4,
+            content.height - 2,
+        )
     } else {
-        queue.x + 1
+        fill(f, content, PANEL);
+        r(content.x + 1, content.y, content.width - 2, content.height)
     };
-    let meta_width = queue.right().saturating_sub(meta_x + 1);
-    if panel_height >= 4 {
-        let status = if a.pending {
-            a.t("ОТКРЫВАЕТСЯ", "OPENING")
-        } else if a.playing && !a.paused {
-            a.t("СЕЙЧАС ИГРАЕТ", "NOW PLAYING")
-        } else if a.paused && a.playing {
-            a.t("НА ПАУЗЕ", "PAUSED")
+    let meta_height = if roomy { 4 } else { 2 };
+    let controls_height = if inside.height >= 17 {
+        6
+    } else if inside.height >= 13 {
+        5
+    } else {
+        3
+    };
+    player_metadata(
+        f,
+        a,
+        r(inside.x, inside.y, inside.width, meta_height),
+        current.as_ref(),
+        cover.is_none(),
+    );
+    player_controls(
+        f,
+        a,
+        r(
+            inside.x,
+            inside.y + meta_height,
+            inside.width,
+            controls_height,
+        ),
+        current.as_ref(),
+    );
+    let queue_y = inside.y + meta_height + controls_height;
+    player_queue(
+        f,
+        a,
+        r(inside.x, queue_y, inside.width, inside.bottom() - queue_y),
+    );
+}
+
+fn player_panel(f: &mut Frame, area: Rect) {
+    f.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(EDGE))
+            .style(Style::default().bg(PANEL)),
+        area,
+    );
+}
+
+fn player_metadata(
+    f: &mut Frame,
+    a: &mut App,
+    area: Rect,
+    current: Option<&Item>,
+    thumbnail: bool,
+) {
+    let mut x = area.x;
+    let mut y = area.y;
+    if area.height >= 4 {
+        let (status, color) = if a.pending {
+            (a.t("Загрузка трека", "Loading track"), ACC)
+        } else if a.playing && a.paused {
+            (a.t("Ⅱ  На паузе", "Ⅱ  Paused"), MUTED)
+        } else if a.playing {
+            (a.t("▶  Сейчас играет", "▶  Now playing"), PLAYBACK)
         } else {
-            a.t("ТЕКУЩИЙ ТРЕК", "CURRENT TRACK")
+            (a.t("Текущий трек", "Current track"), MUTED)
         };
-        write(f, r(meta_x, queue.y, meta_width, 1), status, ACC, PANEL);
+        write(f, r(x, y, area.width, 1), status, color, PANEL);
+        y += 1;
     }
-    let track_y = queue.y + u16::from(panel_height >= 4);
-    let track_title = current.as_ref().map_or(
+    if thumbnail {
+        art(f, a, r(x, y, 4, 2), current);
+        x += 6;
+    } else if area.height < 4 && a.playing && !a.paused {
+        write(f, r(x, y, 2, 1), "▶", PLAYBACK, PANEL);
+        x += 2;
+    }
+    let width = area.right() - x;
+    let label = current.map_or(
         a.t("Трек не выбран", "No track selected"),
         |item| item.title.as_str(),
     );
-    title(
-        f,
-        r(meta_x, track_y, meta_width, 1),
-        track_title,
-        TEXT,
-        PANEL,
-    );
-    if let Some(item) = &current {
-        artist_button(
+    title(f, r(x, y, width, 1), label, TEXT, PANEL);
+    if let Some(item) = current {
+        artist_button(f, a, r(x, y + 1, width, 1), &item.artist, PANEL);
+    }
+}
+
+fn player_queue(f: &mut Frame, a: &mut App, area: Rect) {
+    let total = a.lib.queue.len();
+    let step = if area.height >= 8 { 2 } else { 1 };
+    let divider = u16::from(area.height >= 5);
+    if divider > 0 {
+        write(
             f,
-            a,
-            r(meta_x, track_y + 1, meta_width, 1),
-            &item.artist,
+            r(area.x, area.y, area.width, 1),
+            &"─".repeat(usize::from(area.width)),
+            EDGE,
             PANEL,
         );
     }
-    let heading_y = queue.y + panel_height + u16::from(panel_height >= 4);
-    if heading_y < queue.bottom() {
+    let heading_y = area.y + divider;
+    title(
+        f,
+        r(area.x, heading_y, area.width, 1),
+        a.t("Далее в очереди", "Up next"),
+        TEXT,
+        PANEL,
+    );
+    let count = total.to_string();
+    let count_width = count.len() as u16;
+    write(
+        f,
+        r(area.right() - count_width - 1, heading_y, count_width, 1),
+        &count,
+        MUTED,
+        PANEL,
+    );
+    let list_y = heading_y + 1;
+    if total == 0 {
+        write(
+            f,
+            r(area.x, list_y, area.width, 1),
+            a.t(
+                "Очередь пуста · e добавить трек",
+                "Queue is empty · e to add a track",
+            ),
+            MUTED,
+            PANEL,
+        );
+        return;
+    }
+
+    let capacity = usize::from((area.bottom() - list_y) / step);
+    let first = (a.index() + 1).saturating_sub(capacity);
+    let thumbs = step == 2 && area.width >= 40;
+    for index in first..total.min(first + capacity) {
+        let item = a.lib.queue[index].track.clone();
+        let y = list_y + (index - first) as u16 * step;
+        let row = r(area.x, y, area.width, step);
+        let selected = a.index() == index;
+        let focused = selected && a.focus == Control::List;
+        let background = if focused { RAISED } else { PANEL };
+        fill(f, row, background);
+        if focused {
+            write(f, r(row.x, y, 1, 1), "▍", ACC, background);
+            if step == 2 {
+                write(f, r(row.x, y + 1, 1, 1), "▍", ACC, background);
+            }
+        }
+        let mut x = row.x + 2;
+        if thumbs {
+            art(f, a, r(x, y, 4, 2), Some(&item));
+            x += 6;
+        }
+        let duration = if item.seconds > 0 {
+            clock(item.seconds as f64)
+        } else {
+            String::new()
+        };
+        let duration_width = duration.len() as u16;
+        let title_width = row.right() - x - duration_width - 3;
         title(
             f,
-            r(queue.x, heading_y, queue.width, 1),
-            &format!("{}  ·  {}", a.t("Очередь", "Queue"), a.lib.queue.len()),
+            r(x, y, title_width, 1),
+            a.item_title(&item),
             TEXT,
-            BG,
+            background,
         );
-        let list = r(
-            queue.x,
-            heading_y + 1,
-            queue.width,
-            queue.bottom().saturating_sub(heading_y + 1),
-        );
-        let rows = a.rows();
-        if rows.is_empty() {
-            message(
+        if duration_width > 0 {
+            write(
                 f,
-                list,
-                a.t(
-                    "Очередь пуста · e добавить трек",
-                    "Queue is empty · e to add a track",
-                ),
+                r(row.right() - duration_width - 1, y, duration_width, 1),
+                &duration,
+                MUTED,
+                background,
             );
-        } else {
-            let step = match list.height {
-                0 | 1 => 1,
-                2..10 => 2,
-                _ => 3,
-            };
-            show_rows(f, a, list, &rows, step);
         }
+        if step == 2 {
+            write(
+                f,
+                r(x, y + 1, title_width, 1),
+                subtitle(&item, a.cfg.language),
+                MUTED,
+                background,
+            );
+        }
+        a.hits.push((Control::List, row, Some(index)));
     }
-    player_actions(f, a, actions, current.as_ref());
+}
+
+fn player_controls(f: &mut Frame, a: &mut App, area: Rect, current: Option<&Item>) {
+    if area.height < 3 {
+        return;
+    }
+    playback_seek(f, a, r(area.x, area.y, area.width, 1), PANEL);
+    let height = (area.height - 2).min(3);
+    let y = area.y + 1 + (area.height - 2 - height) / 2;
+    transport_row(f, a, r(area.x, y, area.width, height), PANEL);
+    player_actions(f, a, r(area.x, area.bottom() - 1, area.width, 1), current);
 }
 
 fn player_actions(f: &mut Frame, a: &mut App, area: Rect, current: Option<&Item>) {
@@ -1357,31 +1547,53 @@ fn player_actions(f: &mut Frame, a: &mut App, area: Rect, current: Option<&Item>
     let x = area.x + area.width.saturating_sub(width * ACTION_COUNT + gaps) / 2;
     for (index, (control, icon, description, state)) in buttons.into_iter().enumerate() {
         let button_area = r(x + index as u16 * (width + ACTION_GAP), area.y, width, 1);
-        let label = if state == IconState::Selected {
-            Cow::Owned(label_with_suffix(description, " ✓", label_width))
-        } else {
-            Cow::Borrowed(description)
+        let label = match (state, label_width) {
+            (IconState::Selected, 0..5) => Cow::Borrowed("✓"),
+            (IconState::Selected, _) => {
+                Cow::Owned(label_with_suffix(description, " ✓", label_width))
+            }
+            (_, 0..5) => Cow::Borrowed(""),
+            _ => Cow::Borrowed(description),
         };
-        icon_button(
-            f,
-            a,
-            control,
-            button_area,
-            icon,
-            &label,
-            if current.is_some() {
-                state
-            } else {
-                IconState::Disabled
-            },
-        );
+        let state = if current.is_some() {
+            state
+        } else {
+            IconState::Disabled
+        };
+        icon_button_on(f, a, control, button_area, icon, &label, (state, PANEL));
     }
 }
 
 fn footer(f: &mut Frame, a: &mut App, y: u16) {
     let w = f.area().width;
+    let (icon, label) = if a.expanded {
+        (Icon::ChevronDown, a.t("Свернуть", "Collapse"))
+    } else {
+        (Icon::ChevronUp, a.t("Очередь", "Queue"))
+    };
+    if !a.expanded {
+        mini_player(f, a, y);
+    }
+    icon_button(
+        f,
+        a,
+        Control::Expand,
+        r(w - 15, y, 13, 1),
+        icon,
+        label,
+        IconState::Secondary,
+    );
+    if a.expanded {
+        volume_control(f, a, w - 30, y);
+    } else {
+        volume_control(f, a, w - 14, y + 1);
+    }
+}
+
+fn mini_player(f: &mut Frame, a: &mut App, y: u16) {
+    let w = f.area().width;
     let wide = w >= 108;
-    let transport = if wide {
+    let seek = if wide {
         let x = w / 3 + 3;
         r(x, y, w - x - 18, 1)
     } else {
@@ -1389,7 +1601,7 @@ fn footer(f: &mut Frame, a: &mut App, y: u16) {
         r((w - width) / 2, y + 2, width, 1)
     };
     let meta_y = y + u16::from(wide);
-    let meta_right = if wide { transport.x - 3 } else { w - 17 };
+    let meta_right = if wide { seek.x - 3 } else { w - 17 };
     let meta_width = meta_right - 9;
     let current = a.lib.current.clone();
     let track_title = current.as_ref().map_or(
@@ -1407,71 +1619,42 @@ fn footer(f: &mut Frame, a: &mut App, y: u16) {
         artist_button(f, a, r(9, meta_y + 1, meta_width, 1), &item.artist, BG);
     }
 
-    playback_seek(f, a, transport);
-    let button_y = transport.y + if wide { 2 } else { 1 };
+    playback_seek(f, a, seek, BG);
+    let button_y = seek.y + if wide { 2 } else { 1 };
     let button_height = (f.area().height - 1 - button_y).min(2);
-    let group_x = transport.x + (transport.width - 18) / 2;
-    let toggle = if a.playing && !a.paused {
-        Icon::Pause
-    } else {
-        Icon::Play
-    };
-    for (offset, width, control, icon) in [
-        (0, 4, Control::Prev, Icon::SkipBack),
-        (6, 6, Control::Pause, toggle),
-        (14, 4, Control::Next, Icon::SkipForward),
-    ] {
-        transport_button(
-            f,
-            a,
-            control,
-            r(group_x + offset, button_y, width, button_height),
-            icon,
-        );
-    }
+    transport_row(f, a, r(seek.x, button_y, seek.width, button_height), BG);
+}
 
-    let (icon, label) = if a.expanded {
-        (Icon::ChevronDown, a.t("Свернуть", "Collapse"))
-    } else {
-        (Icon::ChevronUp, a.t("Очередь", "Queue"))
-    };
-    icon_button(
-        f,
-        a,
-        Control::Expand,
-        r(w - 15, y, 13, 1),
-        icon,
-        label,
-        IconState::Secondary,
-    );
+fn volume_control(f: &mut Frame, a: &mut App, x: u16, y: u16) {
     let volume = a.cfg.volume.min(100);
     let filled = (u16::from(volume) * 7).div_ceil(100) as usize;
     let levels = format!("{}{}", "▰".repeat(filled), "▱".repeat(7 - filled));
-    button(f, a, Control::Volume, r(w - 14, y + 1, 7, 1), &levels, BG);
-    text(f, w - 6, y + 1, 4, &format!("{volume:>3}%"), MUTED);
+    button(f, a, Control::Volume, r(x, y, 7, 1), &levels, BG);
+    text(f, x + 8, y, 4, &format!("{volume:>3}%"), MUTED);
 }
 
-fn playback_seek(f: &mut Frame, a: &mut App, area: Rect) {
+fn playback_seek(f: &mut Frame, a: &mut App, area: Rect, surface: Color) {
+    if area.width < 18 || area.is_empty() {
+        return;
+    }
     let elapsed = clock(a.position);
     let duration = clock(a.duration);
     let time_width = (elapsed.len().max(duration.len()).max(4) as u16).min((area.width - 10) / 2);
-    text(
+    write(
         f,
-        area.x,
-        area.y,
-        time_width,
+        r(area.x, area.y, time_width, 1),
         &truncate_cells(&elapsed, time_width),
-        MUTED,
+        TEXT,
+        surface,
     );
     let duration = truncate_cells(&duration, time_width);
     let duration_width = Line::raw(duration.as_ref()).width() as u16;
-    text(
+    write(
         f,
-        area.right() - duration_width,
-        area.y,
-        duration_width,
+        r(area.right() - duration_width, area.y, duration_width, 1),
         &duration,
         MUTED,
+        surface,
     );
 
     let rail = r(
@@ -1483,9 +1666,8 @@ fn playback_seek(f: &mut Frame, a: &mut App, area: Rect) {
     let ratio = (a.position / a.duration.max(1.)).clamp(0., 1.);
     let position = (ratio * f64::from(rail.width - 1)).round() as u16;
     let focused = a.button_focused(&Control::Seek);
-    let background = if focused { ACC } else { BG };
-    let played = if focused { BG } else { ACC };
-    let remaining = if focused { EDGE } else { MUTED };
+    let background = if focused { RAISED } else { surface };
+    let remaining = if focused { ACC } else { EDGE };
     write(
         f,
         rail,
@@ -1493,22 +1675,71 @@ fn playback_seek(f: &mut Frame, a: &mut App, area: Rect) {
         remaining,
         background,
     );
-    write(
-        f,
-        r(rail.x, rail.y, position + 1, 1),
-        &format!("{}●", "─".repeat(usize::from(position))),
-        played,
-        background,
-    );
+    if a.duration > 0. {
+        write(
+            f,
+            r(rail.x, rail.y, position + 1, 1),
+            &format!("{}●", "━".repeat(usize::from(position))),
+            PLAYBACK,
+            background,
+        );
+    }
     a.hits.push((Control::Seek, rail, None));
 }
 
-fn transport_button(f: &mut Frame, a: &mut App, control: Control, area: Rect, icon: Icon) {
+fn transport_row(f: &mut Frame, a: &mut App, area: Rect, surface: Color) {
+    let (side, play, gap) = if area.height >= 3 {
+        (6, 8, 2)
+    } else {
+        (5, 7, 2)
+    };
+    let width = 2 * (side + gap) + play;
+    if area.width < width || area.is_empty() {
+        return;
+    }
+    let x = area.x + (area.width - width) / 2;
+    let toggle = if a.playing && !a.paused {
+        Icon::Pause
+    } else {
+        Icon::Play
+    };
+    for (offset, width, control, icon) in [
+        (0, side, Control::Prev, Icon::SkipBack),
+        (side + gap, play, Control::Pause, toggle),
+        (
+            side + play + 2 * gap,
+            side,
+            Control::Next,
+            Icon::SkipForward,
+        ),
+    ] {
+        transport_button(
+            f,
+            a,
+            control,
+            r(x + offset, area.y, width, area.height),
+            icon,
+            surface,
+        );
+    }
+}
+
+fn transport_button(
+    f: &mut Frame,
+    a: &mut App,
+    control: Control,
+    area: Rect,
+    icon: Icon,
+    surface: Color,
+) {
     let focused = a.button_focused(&control);
     let primary = control == Control::Pause;
-    let background = if focused { ACC } else { BG };
-    fill(f, area, background);
-    if a.native_art && area.height == 2 {
+    if a.native_art && area.height >= 2 {
+        let width = match (primary, area.height) {
+            (true, 2) => 5,
+            (true, _) => 8,
+            (false, _) => 4,
+        };
         a.art_placements.push(Placement {
             image: Image::Icon {
                 icon,
@@ -1518,25 +1749,55 @@ fn transport_button(f: &mut Frame, a: &mut App, control: Control, area: Rect, ic
                     IconTone::Normal
                 },
             },
-            area: r(area.x + (area.width - 4) / 2, area.y, 4, 2),
+            area: r(
+                area.x + (area.width - width) / 2,
+                area.y,
+                width,
+                area.height,
+            ),
         });
     } else {
         let y = area.y + area.height / 2;
         let glyph = icon.symbol();
-        let width = Line::raw(glyph).width() as u16;
-        let x = area.x + (area.width - width) / 2;
-        if primary {
-            write(f, r(x - 1, y, 1, 1), "▐", TEXT, background);
-            write(f, r(x, y, width, 1), glyph, BG, TEXT);
-            write(f, r(x + width, y, 1, 1), "▌", TEXT, background);
+        let glyph_width = Line::raw(glyph).width() as u16;
+        let shape_width = if primary { area.width - 1 } else { 4 };
+        let x = area.x + (area.width - shape_width) / 2;
+        let background = if focused {
+            ACC
+        } else if primary {
+            TEXT
         } else {
+            RAISED
+        };
+        let foreground = if focused || primary { BG } else { TEXT };
+        write(f, r(x, y, 1, 1), "▐", background, surface);
+        fill(f, r(x + 1, y, shape_width - 2, 1), background);
+        write(
+            f,
+            r(x + (shape_width - glyph_width) / 2, y, glyph_width, 1),
+            glyph,
+            foreground,
+            background,
+        );
+        write(f, r(x + shape_width - 1, y, 1, 1), "▌", background, surface);
+        if primary && area.height >= 2 {
+            let core = usize::from(shape_width - 2);
             write(
                 f,
-                r(x, y, width, 1),
-                glyph,
-                if focused { BG } else { MUTED },
+                r(x + 1, y - 1, shape_width - 2, 1),
+                &"▄".repeat(core),
                 background,
+                surface,
             );
+            if area.height == 3 {
+                write(
+                    f,
+                    r(x + 1, y + 1, shape_width - 2, 1),
+                    &"▀".repeat(core),
+                    background,
+                    surface,
+                );
+            }
         }
     }
     a.hits.push((control, area, None));
@@ -1939,7 +2200,7 @@ mod action_layout_tests {
             assert_eq!(app.lib.reactions[&track.id].0, 1);
             terminal.draw(|frame| draw(frame, &mut app))?;
             let buffer = terminal.backend().buffer();
-            assert!((like.x..like.right()).all(|x| buffer[(x, like.y)].bg == BG));
+            assert!((like.x..like.right()).all(|x| buffer[(x, like.y)].bg == PANEL));
             if native {
                 assert!(app.art_placements.iter().any(|placement| {
                     placement.image
@@ -1957,23 +2218,29 @@ mod action_layout_tests {
                     .map(|column| terminal.backend().buffer()[(column, area.y)].symbol())
                     .collect::<String>()
             };
-            assert!(row(like).contains("Лайк ✓"));
+            assert!(row(like).contains('✓'));
+            if columns >= 120 {
+                assert!(row(like).contains("Лайк ✓"));
+            }
             assert!(!row(dislike).contains('✓'));
             let buffer = terminal.backend().buffer();
             assert!((dislike.x..dislike.right()).all(|x| buffer[(x, dislike.y)].bg == ACC));
-            assert_eq!(buffer[(dislike.right(), dislike.y)].bg, BG);
+            assert_eq!(buffer[(dislike.right(), dislike.y)].bg, PANEL);
             app.key(KeyEvent::from(KeyCode::Enter));
             assert_eq!(app.lib.reactions[&track.id].0, -1);
             terminal.draw(|frame| draw(frame, &mut app))?;
             let buffer = terminal.backend().buffer();
-            assert!((dislike.x..dislike.right()).all(|x| buffer[(x, dislike.y)].bg == BG));
+            assert!((dislike.x..dislike.right()).all(|x| buffer[(x, dislike.y)].bg == PANEL));
             app.key(KeyEvent::from(KeyCode::Tab));
             terminal.draw(|frame| draw(frame, &mut app))?;
             let buffer = terminal.backend().buffer();
             let dislike_label: String = (dislike.x..dislike.right())
                 .map(|column| buffer[(column, dislike.y)].symbol())
                 .collect();
-            assert!(dislike_label.contains("Дизлайк ✓"));
+            assert!(dislike_label.contains('✓'));
+            if columns >= 120 {
+                assert!(dislike_label.contains("Дизлайк ✓"));
+            }
             app.click(dislike.x + ICON_LABEL_INSET, dislike.y);
             assert!(app.lib.reactions.is_empty());
             assert_eq!(
@@ -1993,7 +2260,25 @@ mod action_layout_tests {
             let download_label: String = (download.x..download.right())
                 .map(|column| buffer[(column, download.y)].symbol())
                 .collect();
-            assert!(download_label.contains("Загрузка"));
+            if columns >= 120 {
+                assert!(download_label.contains("Загрузка"));
+            } else if native {
+                assert!(app.art_placements.iter().any(|placement| {
+                    placement.image
+                        == Image::Icon {
+                            icon: Icon::Loader,
+                            tone: IconTone::Normal,
+                        }
+                        && placement.area.intersection(download) == placement.area
+                }));
+            } else {
+                assert!(download_label.contains(Icon::Loader.symbol()));
+            }
+            assert!(
+                app.hits
+                    .iter()
+                    .all(|(control, _, _)| *control != Control::Download)
+            );
             assert_eq!(
                 [Control::Like, Control::Dislike, Control::Add].map(|control| hit(&app, control)),
                 [like, dislike, add]
@@ -2104,7 +2389,47 @@ mod layout_tests {
     }
 
     #[test]
-    fn compact_player_keeps_queue_and_footer_controls() -> anyhow::Result<()> {
+    fn spectrum_uses_spare_space_below_the_cover() -> anyhow::Result<()> {
+        let mut app = App::new(
+            Library::default(),
+            Config::default(),
+            mpsc::channel().0,
+            mpsc::channel().0,
+            mpsc::channel().0,
+            Arc::new(AtomicU64::new(0)),
+        );
+        app.expanded = true;
+        app.playing = true;
+        app.spectrum[0] = 100;
+        let mut terminal = Terminal::new(TestBackend::new(220, 46))?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        assert!(app.spectrum_visible);
+
+        let buffer = terminal.backend().buffer();
+        let cover_x = (220 - 146) / 2;
+        let cover_right = cover_x + 146 * 41 / 100 - 1;
+        let cover_bottom = (5..43)
+            .find(|&y| buffer[(cover_x, y)].symbol() == "╰")
+            .unwrap();
+        let chart_top = cover_bottom + 2;
+        assert_eq!(buffer[(cover_x, chart_top)].symbol(), "╭");
+        assert_eq!(buffer[(cover_right, chart_top)].symbol(), "╮");
+        assert_eq!(buffer[(cover_x + 2, chart_top + 1)].fg, PLAYBACK);
+
+        app.paused = true;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(cover_x + 2, chart_top + 1)].symbol(), " ");
+        assert_eq!(buffer[(cover_x + 2, 41)].symbol(), "▁");
+
+        terminal.backend_mut().resize(80, 24);
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        assert!(!app.spectrum_visible);
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_player_keeps_queue_and_controls_at_all_supported_sizes() -> anyhow::Result<()> {
         let mut app = App::new(
             Library::default(),
             Config::default(),
@@ -2127,8 +2452,7 @@ mod layout_tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
             terminal.draw(|frame| draw(frame, &mut app))?;
             let buffer = terminal.backend().buffer();
-            let footer_y = height - if height >= 20 { 6 } else { 5 };
-            let wide = width >= 108;
+            let footer_y = height - 2;
             let controls: Vec<_> = app
                 .hits
                 .iter()
@@ -2137,16 +2461,14 @@ mod layout_tests {
             assert_eq!(controls.len(), 1);
             assert_eq!(controls[0].1.y, footer_y);
             assert!(app.hits.iter().any(|(control, area, index)| {
-                *control == Control::List && *index == Some(0) && area.bottom() < footer_y
+                *control == Control::List && *index == Some(0) && area.bottom() <= footer_y
             }));
             let (_, artist, _) = app
                 .hits
                 .iter()
-                .find(|(control, area, _)| {
-                    *control == Control::Artist && area.y == footer_y + 1 + u16::from(wide)
-                })
+                .find(|(control, _, _)| *control == Control::Artist)
                 .unwrap();
-            assert!(artist.width >= if wide { 30 } else { width - 27 });
+            assert!(artist.width >= 28 && artist.y < footer_y);
             if width == 95 {
                 metadata_95 = artist.width;
             }
@@ -2169,7 +2491,7 @@ mod layout_tests {
             );
             assert!(seek.width >= 8);
             assert_eq!(seek.height, 1);
-            assert!(seek.y < play.y);
+            assert!(artist.y < seek.y && seek.y < play.y && play.bottom() < footer_y);
             assert_eq!(prev.width, next.width);
             assert_eq!(prev.y, play.y);
             assert_eq!(next.y, play.y);
@@ -2179,6 +2501,17 @@ mod layout_tests {
             };
             assert_eq!(row(seek.x - 5, seek.x - 1), "0:42");
             assert_eq!(row(seek.right() + 1, seek.right() + 5), "5:07");
+            assert!((seek.x..seek.right()).any(|x| {
+                buffer[(x, seek.y)].symbol() == "●" && buffer[(x, seek.y)].fg == PLAYBACK
+            }));
+            let queue = app
+                .hits
+                .iter()
+                .find(|(control, _, _)| *control == Control::List)
+                .unwrap()
+                .1;
+            assert!(queue.y > play.y);
+            assert_eq!(buffer[(queue.x, queue.y)].fg, ACC);
             assert!(buffer.content().iter().any(|cell| cell.symbol() == "✓"));
         }
         Ok(())
@@ -2218,34 +2551,31 @@ mod layout_tests {
                 .find(|(control, _, _)| *control == Control::Pause)
                 .unwrap()
                 .1;
-            let buffer = terminal.backend().buffer();
-            for y in hit.top()..hit.bottom() {
-                for x in hit.left()..hit.right() {
-                    assert_eq!(buffer[(x, y)].bg, ACC);
-                }
-            }
+            assert_eq!(placement.area.intersection(hit), placement.area);
             if let Some(previous) = circle {
                 assert_eq!(placement.area, previous);
             }
             circle = Some(placement.area);
         }
-        let hit = |app: &App, target| {
-            app.hits
-                .iter()
-                .find(|(control, _, _)| *control == target)
-                .unwrap()
-                .1
-        };
-        for control in [Control::Pause, Control::Seek, Control::Volume] {
-            let area = hit(&app, control);
-            app.click(area.x, area.y);
-            terminal.draw(|frame| draw(frame, &mut app))?;
-            let buffer = terminal.backend().buffer();
-            assert!(
-                (area.y..area.bottom())
-                    .all(|y| { (area.x..area.right()).all(|x| buffer[(x, y)].bg == BG) })
-            );
-        }
+        let seek = app
+            .hits
+            .iter()
+            .find(|(control, _, _)| *control == Control::Seek)
+            .unwrap()
+            .1;
+        app.click(seek.x, seek.y);
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        assert_eq!(
+            terminal.backend().buffer()[(seek.right() - 1, seek.y)].bg,
+            BG
+        );
+        assert!(app.art_placements.iter().any(|placement| {
+            placement.image
+                == Image::Icon {
+                    icon: Icon::Pause,
+                    tone: IconTone::Normal,
+                }
+        }));
         Ok(())
     }
 }

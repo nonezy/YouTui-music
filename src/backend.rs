@@ -532,7 +532,13 @@ impl Drop for Mpv {
     }
 }
 
-fn read_mpv_events(reader: UnixStream, generation: u64, ipc: &Mutex<MpvIpc>, tx: &Sender<Event>) {
+fn read_mpv_events(
+    reader: UnixStream,
+    generation: u64,
+    process_id: u32,
+    ipc: &Mutex<MpvIpc>,
+    tx: &Sender<Event>,
+) {
     let mut active_entry = None;
     let mut rejection = None;
     for line in BufReader::new(reader).lines().map_while(Result::ok) {
@@ -566,6 +572,7 @@ fn read_mpv_events(reader: UnixStream, generation: u64, ipc: &Mutex<MpvIpc>, tx:
             }
             Some("file-loaded") => {
                 event["playlist_entry_id"] = json!(active_entry);
+                event["player_pid"] = json!(process_id);
                 playback_log("mpv", "файл открыт");
             }
             Some("end-file") if event["playlist_entry_id"].as_i64() == active_entry => {
@@ -624,7 +631,8 @@ impl Mpv {
         let reader = socket.try_clone()?;
         let ipc = Arc::new(Mutex::new(MpvIpc::default()));
         let reader_ipc = ipc.clone();
-        thread::spawn(move || read_mpv_events(reader, generation, &reader_ipc, &tx));
+        let process_id = child.id();
+        thread::spawn(move || read_mpv_events(reader, generation, process_id, &reader_ipc, &tx));
         let mut p = Self {
             child,
             socket,

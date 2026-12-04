@@ -3,6 +3,7 @@ use crate::{
     catalog::{self, BrowseTarget, CatalogItem, CatalogResponse, HomeShelf, SearchFilter, Target},
     model::*,
     session::Session,
+    spectrum::BARS,
     updates,
 };
 use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers};
@@ -240,6 +241,9 @@ pub struct App {
     pub notice: String,
     pub paused: bool,
     pub playing: bool,
+    playback_pid: Option<u32>,
+    pub spectrum: [u8; BARS],
+    pub spectrum_visible: bool,
     pub position: f64,
     pub duration: f64,
     pub arts: HashMap<String, Artwork>,
@@ -327,6 +331,9 @@ impl App {
             notice: String::new(),
             paused: false,
             playing: false,
+            playback_pid: None,
+            spectrum: [0; BARS],
+            spectrum_visible: false,
             position: 0.,
             duration: 0.,
             arts: HashMap::new(),
@@ -842,6 +849,19 @@ impl App {
         }
     }
 
+    pub fn spectrum_source(&self) -> Option<u32> {
+        if self.expanded
+            && self.spectrum_visible
+            && self.dialog.is_none()
+            && self.playing
+            && !self.paused
+        {
+            self.playback_pid
+        } else {
+            None
+        }
+    }
+
     fn playback_event(&mut self, message: Value) -> bool {
         if let Some(serial) = message["request_id"].as_u64().filter(|&serial| serial != 0) {
             if Some(serial) != self.play_req.map(|request| request.serial) {
@@ -907,6 +927,9 @@ impl App {
                 _ => return false,
             },
             Some("file-loaded") => {
+                self.playback_pid = message["player_pid"]
+                    .as_u64()
+                    .and_then(|id| id.try_into().ok());
                 self.playing = true;
                 self.pending = false;
                 self.resume = None;
@@ -2449,6 +2472,8 @@ mod tests {
         a.lib.current = Some(current.track);
         a.lib.current_entry_id = Some(current.entry_id);
         a.pending = true;
+        a.expanded = true;
+        a.spectrum_visible = true;
         let request = a.begin_playback_request(current.entry_id);
         a.mpv_load = MpvLoad::Awaiting(vec![]);
         assert!(a.event(Event::Audio(json!({
@@ -2457,13 +2482,28 @@ mod tests {
         }))));
         assert!(a.event(Event::Audio(json!({
             "event": "file-loaded", "player_generation": 2, "playlist_entry_id": 1,
+            "player_pid": 1234,
         }))));
+        assert_eq!(a.spectrum_source(), Some(1234));
+        assert!(!a.event(Event::Audio(json!({
+            "event": "file-loaded", "player_generation": 1, "playlist_entry_id": 1,
+            "player_pid": 1111,
+        }))));
+        assert_eq!(a.spectrum_source(), Some(1234));
         assert!(!a.event(Event::Audio(json!({
             "event": "end-file", "player_generation": 1, "playlist_entry_id": 1,
             "reason": "error", "file_error": "loading failed",
         }))));
         assert!(a.playing);
         assert!(a.playback_retry_at.is_none());
+        assert!(a.event(Event::Audio(json!({
+            "event": "property-change", "name": "pause", "data": true,
+            "player_generation": 2, "playlist_entry_id": 1,
+        }))));
+        assert_eq!(a.spectrum_source(), None);
+        a.paused = false;
+        a.expanded = false;
+        assert_eq!(a.spectrum_source(), None);
     }
 
     #[test]
@@ -2711,19 +2751,21 @@ mod tests {
                 .count(),
             1
         );
-        assert!(
-            a.art_placements
-                .iter()
-                .filter(|placement| matches!(
-                    placement.image,
-                    Image::Cover {
-                        pixelated: false,
-                        ..
-                    }
-                ))
-                .count()
-                >= 3
-        );
+        let queue_row = a
+            .hits
+            .iter()
+            .find(|(control, _, _)| *control == Control::List)
+            .unwrap()
+            .1;
+        assert!(a.art_placements.iter().any(|placement| {
+            matches!(
+                placement.image,
+                Image::Cover {
+                    pixelated: false,
+                    ..
+                }
+            ) && placement.area.intersection(queue_row) == placement.area
+        }));
 
         a.cfg.cover_mode = CoverMode::Hd;
         term.draw(|f| crate::ui::draw(f, &mut a))?;
