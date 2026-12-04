@@ -88,7 +88,7 @@ MUSIC_UI_PROXY=http://127.0.0.1:8080 Youtui-music
 
 SOCKS5h resolves hostnames through the proxy. The Python dependencies from `requirements.txt` provide SOCKS support for the catalog. For proxied audio playback, use an mpv build with the libcurl network backend. [mpv network backend](https://mpv.io/manual/stable/#network-backend-libcurl)
 
-Stream URLs are cached in memory by track and session. A signed URL expires from the cache one minute before its deadline. URLs without a deadline stay cached for up to 15 minutes. On HTTP 403 or 410, the player resolves a fresh URL once and restores the playback position.
+Stream URLs are cached in memory by track and session. A signed URL expires from the cache one minute before its deadline. URLs without a deadline stay cached for up to 15 minutes. After an mpv playback error, the player retries the current track up to three times with short delays. For streams, each retry resolves a fresh URL through the same route and restores the playback position. Selecting another track cancels a pending retry.
 
 Playback stages and error categories are logged to `${XDG_STATE_HOME:-$HOME/.local/state}/music-ui/playback.log`. Look for `yt-dlp` to check stream resolution and `mpv` to check playback.
 

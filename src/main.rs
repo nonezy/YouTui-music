@@ -129,7 +129,9 @@ fn main() -> Result<()> {
             for e in rx.try_iter().take(64) {
                 dirty |= a.event(e)
             }
-            dirty |= a.art_retry_due(Instant::now());
+            let now = Instant::now();
+            a.run_playback_retry(now);
+            dirty |= a.art_retry_due(now);
             if dirty {
                 term.draw(|f| ui::draw(f, &mut a))?;
                 graphics.sync(io::stdout().lock(), &a.art_placements, &a.arts, a.cell_size)?;

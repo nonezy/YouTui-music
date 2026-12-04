@@ -75,6 +75,9 @@ pub(crate) fn route(command: &mut Command) -> &mut Command {
 }
 
 pub fn playback_log(stage: &str, outcome: &str) {
+    if cfg!(test) {
+        return;
+    }
     let dir = xdg("XDG_STATE_HOME", ".local/state");
     if fs::create_dir_all(&dir).is_err() {
         return;
@@ -487,19 +490,105 @@ fn stream_rejection(message: &str) -> Option<u16> {
     }
     None
 }
+pub const MPV_IPC_CLOSED: &str = "mpv: соединение IPC прервано";
+
+#[derive(Default)]
+struct MpvIpc {
+    closed: bool,
+    load_request: Option<u64>,
+}
+
+impl MpvIpc {
+    fn register(&mut self, command: &Value) -> Result<()> {
+        ensure!(!self.closed, "{MPV_IPC_CLOSED}");
+        if command["command"][0] == "loadfile"
+            && let Some(serial) = command["request_id"].as_u64()
+        {
+            self.load_request = Some(serial);
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Option<u64> {
+        let was_closed = std::mem::replace(&mut self.closed, true);
+        if was_closed { None } else { self.load_request }
+    }
+}
+
 struct Mpv {
     child: Child,
     socket: UnixStream,
+    ipc: Arc<Mutex<MpvIpc>>,
     _private: tempfile::TempDir,
 }
 impl Drop for Mpv {
     fn drop(&mut self) {
+        self.ipc.lock().unwrap().close();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
+
+fn read_mpv_events(reader: UnixStream, generation: u64, ipc: &Mutex<MpvIpc>, tx: &Sender<Event>) {
+    let mut active_entry = None;
+    let mut rejection = None;
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        let Ok(mut event @ Value::Object(_)) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match event["event"].as_str() {
+            Some("start-file") => {
+                active_entry = event["playlist_entry_id"].as_i64();
+                rejection = None;
+            }
+            Some("log-message") => {
+                let message = event["text"].as_str().unwrap_or_default();
+                if let Some(status) = stream_rejection(message) {
+                    rejection = Some(status);
+                    playback_log(
+                        "mpv",
+                        if status == 403 {
+                            "HTTP 403"
+                        } else {
+                            "HTTP 410"
+                        },
+                    );
+                } else if let Some(kind) = failure_kind(message, Language::Russian) {
+                    playback_log("mpv", kind);
+                }
+                continue;
+            }
+            Some("property-change") => {
+                event["playlist_entry_id"] = json!(active_entry);
+            }
+            Some("file-loaded") => {
+                event["playlist_entry_id"] = json!(active_entry);
+                playback_log("mpv", "файл открыт");
+            }
+            Some("end-file") if event["playlist_entry_id"].as_i64() == active_entry => {
+                if event["reason"] == "error" {
+                    event["stream_http_rejection"] = json!(rejection);
+                    playback_log("mpv", "ошибка открытия или чтения медиа");
+                }
+                active_entry = None;
+                rejection = None;
+            }
+            _ => {}
+        }
+        event["player_generation"] = json!(generation);
+        if tx.send(Event::Audio(event)).is_err() {
+            break;
+        }
+    }
+    let abandoned = ipc.lock().unwrap().close();
+    if let Some(serial) = abandoned {
+        playback_log("mpv", MPV_IPC_CLOSED);
+        let _ = tx.send(Event::PlayerError(Some(serial), MPV_IPC_CLOSED.into()));
+    }
+}
+
 impl Mpv {
-    fn start(tx: Sender<Event>) -> Result<Self> {
+    fn start(tx: Sender<Event>, generation: u64) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let sock = dir.path().join("ipc");
         let mut child = route(&mut Command::new("mpv"))
@@ -530,58 +619,13 @@ impl Mpv {
             thread::sleep(Duration::from_millis(20))
         };
         let reader = socket.try_clone()?;
-        thread::spawn(move || {
-            let mut active_entry = None;
-            let mut rejection = None;
-            for line in BufReader::new(reader).lines().map_while(Result::ok) {
-                let Ok(mut event) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                match event["event"].as_str() {
-                    Some("start-file") => {
-                        active_entry = event["playlist_entry_id"].as_i64();
-                        rejection = None;
-                    }
-                    Some("log-message") => {
-                        let message = event["text"].as_str().unwrap_or_default();
-                        if let Some(status) = stream_rejection(message) {
-                            rejection = Some(status);
-                            playback_log(
-                                "mpv",
-                                if status == 403 {
-                                    "HTTP 403"
-                                } else {
-                                    "HTTP 410"
-                                },
-                            );
-                        } else if let Some(kind) = failure_kind(message, Language::Russian) {
-                            playback_log("mpv", kind);
-                        }
-                        continue;
-                    }
-                    Some("property-change") => {
-                        event["playlist_entry_id"] = json!(active_entry);
-                    }
-                    Some("file-loaded") => {
-                        event["playlist_entry_id"] = json!(active_entry);
-                        playback_log("mpv", "файл открыт");
-                    }
-                    Some("end-file") if event["playlist_entry_id"].as_i64() == active_entry => {
-                        if event["reason"] == "error" {
-                            event["stream_http_rejection"] = json!(rejection);
-                            playback_log("mpv", "ошибка открытия или чтения медиа");
-                        }
-                        active_entry = None;
-                        rejection = None;
-                    }
-                    _ => {}
-                }
-                let _ = tx.send(Event::Audio(event));
-            }
-        });
+        let ipc = Arc::new(Mutex::new(MpvIpc::default()));
+        let reader_ipc = ipc.clone();
+        thread::spawn(move || read_mpv_events(reader, generation, &reader_ipc, &tx));
         let mut p = Self {
             child,
             socket,
+            ipc,
             _private: dir,
         };
         p.send(json!({"command":["request_log_messages","error"]}))?;
@@ -590,7 +634,17 @@ impl Mpv {
         }
         Ok(p)
     }
+
+    fn is_closed(&self) -> bool {
+        self.ipc.lock().unwrap().closed
+    }
+
+    fn last_load_request(&self) -> Option<u64> {
+        self.ipc.lock().unwrap().load_request
+    }
+
     fn send(&mut self, v: Value) -> Result<()> {
+        self.ipc.lock().unwrap().register(&v)?;
         writeln!(self.socket, "{v}")?;
         Ok(())
     }
@@ -604,6 +658,7 @@ pub fn player(
     let (s, r) = mpsc::channel::<Value>();
     let handle = thread::spawn(move || {
         let mut p = None;
+        let mut generation = 0;
         for command in r {
             let request = command.get("request_id").and_then(Value::as_u64);
             let is_stale = || {
@@ -615,8 +670,12 @@ pub fn player(
                 continue;
             }
             let result = (|| -> Result<()> {
+                if p.as_ref().is_some_and(Mpv::is_closed) {
+                    p = None;
+                }
                 if p.is_none() {
-                    p = Some(Mpv::start(tx.clone())?)
+                    generation += 1;
+                    p = Some(Mpv::start(tx.clone(), generation)?);
                 }
                 if !is_stale() {
                     p.as_mut().unwrap().send(command)?;
@@ -624,6 +683,7 @@ pub fn player(
                 Ok(())
             })();
             if let Err(error) = result {
+                let request = request.or_else(|| p.as_ref().and_then(Mpv::last_load_request));
                 p = None;
                 let _ = tx.send(Event::PlayerError(request, error.to_string()));
             }
@@ -669,6 +729,21 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn mpv_ipc_disconnect_reports_the_last_load_once() -> Result<()> {
+        let mut ipc = MpvIpc::default();
+        ipc.register(&json!({"command":["loadfile","first","replace"],"request_id":12}))?;
+        ipc.register(&json!({"command":["loadfile","second","replace"],"request_id":13}))?;
+        ipc.register(&json!({
+            "command": ["get_property", "audio-device-list"],
+            "request_id": AUDIO_DEVICES_REQUEST,
+        }))?;
+        assert_eq!(ipc.close(), Some(13));
+        assert_eq!(ipc.close(), None);
+        assert!(ipc.register(&json!({"command":["stop"]})).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn saved_proxy_can_be_overridden_for_one_launch() {
         let saved = Some("socks5h://127.0.0.1:1080".to_owned());
         assert_eq!(
@@ -709,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_expired_stream_errors_without_retrying_proxy_or_decoder_failures() {
+    fn recognizes_rejected_stream_urls_without_misclassifying_other_failures() {
         assert_eq!(stream_rejection("HTTP error 403"), Some(403));
         assert_eq!(stream_rejection("HTTP 410 Gone"), Some(410));
         assert_eq!(

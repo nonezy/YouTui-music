@@ -38,6 +38,35 @@ impl ArtworkRetry {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MpvEntry {
+    generation: u64,
+    id: i64,
+}
+
+impl MpvEntry {
+    fn from_message(message: &Value, entry: &Value) -> Option<Self> {
+        Some(Self {
+            generation: message["player_generation"].as_u64().unwrap_or_default(),
+            id: entry["playlist_entry_id"].as_i64()?,
+        })
+    }
+}
+
+#[derive(Default)]
+enum MpvLoad {
+    #[default]
+    Idle,
+    Awaiting(Vec<Value>),
+    Active(MpvEntry),
+}
+
+const PLAYBACK_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Control {
     Settings,
@@ -220,9 +249,11 @@ pub struct App {
     play_req: Option<PlaybackRequest>,
     playback_serial: Arc<AtomicU64>,
     pub pending: bool,
-    entry: Option<i64>,
-    stream_session: Option<Session>,
+    mpv_load: MpvLoad,
     request_session: Session,
+    playback_files: Vec<PathBuf>,
+    playback_retries: usize,
+    playback_retry_at: Option<Instant>,
     resume: Option<(f64, bool)>,
     past: Vec<QueueEntry>,
     pub quit: bool,
@@ -298,9 +329,11 @@ impl App {
             play_req: None,
             playback_serial,
             pending: false,
-            entry: None,
-            stream_session: None,
+            mpv_load: MpvLoad::Idle,
             request_session: Session::Guest,
+            playback_files: vec![],
+            playback_retries: 0,
+            playback_retry_at: None,
             resume: None,
             past: vec![],
             quit: false,
@@ -639,8 +672,9 @@ impl App {
         self.lib.current_entry_id = Some(entry.entry_id);
         let t = entry.track;
         self.pending = true;
-        self.entry = None;
-        self.stream_session = None;
+        self.mpv_load = MpvLoad::Idle;
+        self.playback_retries = 0;
+        self.playback_retry_at = None;
         self.resume = None;
         self.playing = false;
         self.position = 0.;
@@ -662,21 +696,180 @@ impl App {
         {
             paths.swap(0, i);
         }
+        self.playback_files = paths;
         self.lib.current = Some(t.clone());
         self.command(json!(["stop"]));
         self.notice = self.t("Открытие трека…", "Opening track…").into();
         self.request_session = self.cfg.session();
+        self.resolve_playback(request, t, false);
+        self.save();
+    }
+
+    fn resolve_playback(&self, request: PlaybackRequest, track: Item, refresh: bool) {
         backend::resolve(
             self.tx.clone(),
             request,
-            t,
-            paths,
+            track,
+            self.playback_files.clone(),
             self.request_session.clone(),
-            false,
+            refresh,
             self.cfg.language,
         );
-        self.save();
     }
+
+    fn playback_failed(&mut self, reason: &str, now: Instant) {
+        if self.playback_retry_at.is_some() {
+            return;
+        }
+        let Some(request) = self
+            .play_req
+            .filter(|request| Some(request.entry_id) == self.lib.current_entry_id)
+        else {
+            return;
+        };
+        self.mpv_load = MpvLoad::Idle;
+        self.playing = false;
+        let limit = PLAYBACK_RETRY_DELAYS.len();
+        if let Some(&delay) = PLAYBACK_RETRY_DELAYS.get(self.playback_retries) {
+            self.resume.get_or_insert((self.position, self.paused));
+            self.begin_playback_request(request.entry_id);
+            self.playback_retries += 1;
+            self.playback_retry_at = Some(now + delay);
+            self.pending = true;
+            let label = self.t("Повтор воспроизведения", "Retrying playback");
+            let count = self.playback_retries;
+            self.notice = format!("{label} {count}/{limit} · {reason}");
+            backend::playback_log("mpv", &format!("автоматический повтор {count}/{limit}"));
+        } else {
+            self.pending = false;
+            self.resume = None;
+            if let Some(track) = &self.lib.current {
+                backend::discard_stream(&track.id, &self.request_session);
+            }
+            let label = self.t(
+                "Не удалось воспроизвести после повторов",
+                "Playback failed after retries",
+            );
+            self.notice = format!("{label} ({limit}) · {reason}");
+        }
+    }
+
+    pub fn run_playback_retry(&mut self, now: Instant) {
+        if !self
+            .playback_retry_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return;
+        }
+        self.playback_retry_at = None;
+        if let Some(request) = self.play_req
+            && let Some(current) = self.current_entry()
+            && current.entry_id == request.entry_id
+        {
+            self.resolve_playback(request, current.track, true);
+        }
+    }
+
+    fn playback_event(&mut self, message: Value) -> bool {
+        if let Some(serial) = message["request_id"].as_u64().filter(|&serial| serial != 0) {
+            if Some(serial) != self.play_req.map(|request| request.serial) {
+                return false;
+            }
+            let MpvLoad::Awaiting(waiting) = &mut self.mpv_load else {
+                return false;
+            };
+            if message["error"] != "success" {
+                let error = message["error"].as_str().unwrap_or("loadfile failed");
+                self.playback_failed(&format!("mpv: {error}"), Instant::now());
+            } else if let Some(entry) = MpvEntry::from_message(&message, &message["data"]) {
+                let early_events = std::mem::take(waiting);
+                self.mpv_load = MpvLoad::Active(entry);
+                for event in early_events {
+                    self.playback_event(event);
+                }
+            } else {
+                self.playback_failed(
+                    self.t(
+                        "mpv не подтвердил загрузку трека",
+                        "mpv did not confirm the track load",
+                    ),
+                    Instant::now(),
+                );
+            }
+            return true;
+        }
+
+        let Some(entry) = MpvEntry::from_message(&message, &message) else {
+            return false;
+        };
+        let event = message["event"].as_str();
+        if let MpvLoad::Awaiting(waiting) = &mut self.mpv_load {
+            // mpv can emit playback events before the loadfile reply identifies its entry.
+            if matches!(event, Some("file-loaded" | "end-file" | "property-change")) {
+                if waiting.len() == 16 {
+                    waiting.remove(0);
+                }
+                waiting.push(message);
+            }
+            return false;
+        }
+        if !matches!(self.mpv_load, MpvLoad::Active(active) if active == entry) {
+            return false;
+        }
+        match event {
+            Some("property-change") => match message["name"].as_str() {
+                Some("pause") => self.paused = message["data"].as_bool().unwrap_or(false),
+                Some("duration") => {
+                    if let Some(duration) = message["data"].as_f64() {
+                        self.duration = duration;
+                    }
+                }
+                Some("time-pos") => {
+                    let Some(position) = message["data"].as_f64() else {
+                        return false;
+                    };
+                    let changed = position as u64 != self.position as u64;
+                    self.position = position;
+                    return changed;
+                }
+                _ => return false,
+            },
+            Some("file-loaded") => {
+                self.playing = true;
+                self.pending = false;
+                self.resume = None;
+                self.notice.clear();
+                if let Some(track) = self.lib.current.clone() {
+                    self.lib.record(track);
+                    self.save();
+                }
+            }
+            Some("end-file") => {
+                if message["reason"] == "error" {
+                    let reason = if let Some(status) = message["stream_http_rejection"].as_u64() {
+                        format!("mpv: HTTP {status}")
+                    } else {
+                        let error = message["file_error"].as_str().unwrap_or_else(|| {
+                            self.t("не удалось открыть трек", "failed to open the track")
+                        });
+                        format!("mpv: {error}")
+                    };
+                    self.playback_failed(&reason, Instant::now());
+                } else {
+                    self.playing = false;
+                    self.pending = false;
+                    self.mpv_load = MpvLoad::Idle;
+                    self.resume = None;
+                    if message["reason"] == "eof" {
+                        self.next();
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn command(&self, c: Value) {
         let _ = self.ipc.send(json!({"command":c}));
     }
@@ -1064,6 +1257,9 @@ impl App {
                             "mpv could not open its IPC socket",
                         )
                         .to_owned(),
+                    backend::MPV_IPC_CLOSED => self
+                        .t(backend::MPV_IPC_CLOSED, "mpv: IPC connection closed")
+                        .to_owned(),
                     _ => error,
                 };
                 if serial == Some(backend::AUDIO_DEVICES_REQUEST) {
@@ -1075,9 +1271,13 @@ impl App {
                 if serial.is_some() && serial != self.play_req.map(|request| request.serial) {
                     return false;
                 }
-                self.notice = error;
                 if serial.is_some() {
-                    self.pending = false;
+                    if !self.pending && !self.playing {
+                        return false;
+                    }
+                    self.playback_failed(&error, Instant::now());
+                } else if !self.pending {
+                    self.notice = error;
                 }
             }
             Event::Art(url, cover) => {
@@ -1117,18 +1317,27 @@ impl App {
             }
             Event::Source(request, r)
                 if Some(request) == self.play_req
-                    && Some(request.entry_id) == self.lib.current_entry_id =>
+                    && Some(request.entry_id) == self.lib.current_entry_id
+                    && self.pending
+                    && self.playback_retry_at.is_none()
+                    && matches!(self.mpv_load, MpvLoad::Idle) =>
             {
                 match r {
                     Ok(source) => {
+                        let start = self
+                            .resume
+                            .map(|(position, _)| position)
+                            .filter(|&p| p > 0.0);
                         let cmd = match source {
-                            backend::Source::File(p) => json!(["loadfile", p, "replace"]),
+                            backend::Source::File(p) => match start {
+                                Some(position) => {
+                                    json!(["loadfile", p, "replace", -1, {"start":format!("{position:.3}")}])
+                                }
+                                None => json!(["loadfile", p, "replace"]),
+                            },
                             backend::Source::Stream { url, agent } => {
-                                self.stream_session = Some(self.request_session.clone());
                                 let mut options = json!({"user-agent":agent});
-                                if let Some((position, _)) = self.resume
-                                    && position > 0.0
-                                {
+                                if let Some(position) = start {
                                     options["start"] = json!(format!("{position:.3}"));
                                 }
                                 json!(["loadfile", url, "replace", -1, options])
@@ -1140,6 +1349,7 @@ impl App {
                             self.cfg.audio_device
                         ]));
                         self.command(json!(["set_property", "volume", self.cfg.volume.min(100)]));
+                        self.mpv_load = MpvLoad::Awaiting(vec![]);
                         let _ = self
                             .ipc
                             .send(json!({"command":cmd,"request_id":request.serial}));
@@ -1147,8 +1357,13 @@ impl App {
                         self.command(json!(["set_property", "pause", self.paused]));
                     }
                     Err(e) => {
-                        self.pending = false;
-                        self.notice = format!("{} · {e}", self.t("Воспроизведение", "Playback"))
+                        let error = format!("{} · {e}", self.t("Воспроизведение", "Playback"));
+                        if self.playback_retries > 0 {
+                            self.playback_failed(&error, Instant::now());
+                        } else {
+                            self.pending = false;
+                            self.notice = error;
+                        }
                     }
                 }
             }
@@ -1175,106 +1390,7 @@ impl App {
                     }
                     return true;
                 }
-                if let Some(serial) = v["request_id"].as_u64().filter(|&serial| serial != 0) {
-                    if Some(serial) != self.play_req.map(|request| request.serial) {
-                        return false;
-                    }
-                    if v["error"] != "success" {
-                        self.notice = format!("mpv: {}", v["error"]);
-                        self.pending = false
-                    } else {
-                        self.entry = v["data"]["playlist_entry_id"].as_i64()
-                    }
-                }
-                match v["event"].as_str() {
-                    Some("property-change")
-                        if self.entry.is_some()
-                            && self.entry == v["playlist_entry_id"].as_i64() =>
-                    {
-                        match v["name"].as_str() {
-                            Some("pause") => self.paused = v["data"].as_bool().unwrap_or(false),
-                            Some("duration") => {
-                                if let Some(n) = v["data"].as_f64() {
-                                    self.duration = n
-                                }
-                            }
-                            Some("time-pos") => {
-                                let Some(p) = v["data"].as_f64().filter(|_| self.entry.is_some())
-                                else {
-                                    return false;
-                                };
-                                let changed = p as u64 != self.position as u64;
-                                self.position = p;
-                                if !changed {
-                                    return false;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some("file-loaded")
-                        if self.entry.is_some()
-                            && self.entry == v["playlist_entry_id"].as_i64() =>
-                    {
-                        self.playing = true;
-                        self.pending = false;
-                        self.notice.clear();
-                        if let Some(t) = self.lib.current.clone() {
-                            self.lib.record(t);
-                            self.save()
-                        }
-                    }
-                    Some("end-file")
-                        if self.entry.is_some()
-                            && self.entry == v["playlist_entry_id"].as_i64() =>
-                    {
-                        self.playing = false;
-                        self.pending = false;
-                        self.entry = None;
-                        if v["reason"] == "eof" {
-                            self.next()
-                        } else if v["reason"] == "error" {
-                            if let Some(status @ (403 | 410)) = v["stream_http_rejection"].as_u64()
-                                && let Some(session) = self.stream_session.clone()
-                                && let Some(current) = self.current_entry()
-                            {
-                                if self.resume.is_none() {
-                                    self.resume = Some((self.position, self.paused));
-                                    self.request_session = session.clone();
-                                    let request = self.begin_playback_request(current.entry_id);
-                                    self.pending = true;
-                                    self.notice = self
-                                        .t(
-                                            "Обновление ссылки на аудиопоток…",
-                                            "Refreshing the audio stream URL…",
-                                        )
-                                        .into();
-                                    backend::resolve(
-                                        self.tx.clone(),
-                                        request,
-                                        current.track,
-                                        Vec::new(),
-                                        session,
-                                        true,
-                                        self.cfg.language,
-                                    );
-                                } else {
-                                    backend::discard_stream(&current.id, &session);
-                                    self.notice = format!(
-                                        "{} (HTTP {status})",
-                                        self.t(
-                                            "Аудиосервер отклонил обновлённую ссылку",
-                                            "The audio server rejected the refreshed URL"
-                                        )
-                                    );
-                                }
-                            } else {
-                                self.notice = format!("mpv: {}", v["file_error"]);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                return self.playback_event(v);
             }
             Event::Job(i, r) => {
                 self.worker.take();
@@ -2157,10 +2273,120 @@ mod tests {
         assert!(!a.event(Event::Audio(
             json!({"request_id":old.serial,"error":"success","data":{"playlist_entry_id":19}})
         )));
-        assert_eq!(a.entry, Some(20));
+        assert!(matches!(
+            a.mpv_load,
+            MpvLoad::Active(MpvEntry {
+                generation: 0,
+                id: 20
+            })
+        ));
         let retry = a.begin_playback_request(second.entry_id);
         assert!(!a.event(Event::Source(current, file())));
         assert_eq!(a.playback_serial.load(Ordering::Acquire), retry.serial);
+    }
+
+    #[test]
+    fn mpv_startup_failures_share_three_retries_for_one_queue_entry() -> anyhow::Result<()> {
+        let mut a = app();
+        let (events, received) = mpsc::channel();
+        a.tx = events;
+        let audio_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(audio_file.path(), b"test audio")?;
+        a.playback_files = vec![audio_file.path().into()];
+
+        let current = a.lib.entry(Item::group("song", "abcdefghijk", "Track"));
+        let entry_id = current.entry_id;
+        a.lib.current = Some(current.track);
+        a.lib.current_entry_id = Some(entry_id);
+        a.lib
+            .enqueue(Item::group("song", "abcdefghijk", "Next copy"));
+        let next_id = a.lib.queue[0].entry_id;
+        a.pending = true;
+        let initial = a.begin_playback_request(entry_id);
+        assert!(a.event(Event::Source(
+            initial,
+            Ok(backend::Source::File(audio_file.path().into()))
+        )));
+
+        for attempt in 0..=PLAYBACK_RETRY_DELAYS.len() {
+            let request = a.play_req.unwrap();
+            let reply = |error| {
+                Event::Audio(json!({
+                    "request_id": request.serial, "player_generation": 1, "error": error,
+                    "data": {"playlist_entry_id": 20 + attempt},
+                }))
+            };
+            let end = || {
+                Event::Audio(json!({
+                    "event": "end-file", "player_generation": 1, "playlist_entry_id": 20 + attempt,
+                    "reason": "error", "file_error": "loading failed",
+                }))
+            };
+            match attempt {
+                0 => {
+                    // The failure can arrive before mpv replies to loadfile.
+                    assert!(!a.event(end()));
+                    assert!(a.event(reply("success")));
+                }
+                1 => assert!(a.event(reply("error running command"))),
+                2 => assert!(a.event(Event::PlayerError(
+                    Some(request.serial),
+                    backend::MPV_IPC_CLOSED.into(),
+                ))),
+                _ => {
+                    assert!(a.event(reply("success")));
+                    assert!(a.event(end()));
+                }
+            }
+            assert_eq!(a.lib.current_entry_id, Some(entry_id));
+            assert_eq!(a.lib.queue.len(), 1);
+            assert_eq!(a.lib.queue[0].entry_id, next_id);
+            assert!(!a.playing);
+            if attempt < PLAYBACK_RETRY_DELAYS.len() {
+                assert!(a.pending);
+                assert_eq!(a.playback_retries, attempt + 1);
+                let retry = a.play_req.unwrap();
+                assert!(retry.serial > request.serial);
+                assert!(!a.event(reply("error running command")));
+                assert!(!a.event(Event::PlayerError(
+                    Some(request.serial),
+                    "late error".into()
+                )));
+                a.run_playback_retry(a.playback_retry_at.unwrap());
+                let event = received.recv_timeout(Duration::from_secs(2))?;
+                assert!(matches!(&event, Event::Source(resolved, Ok(_)) if *resolved == retry));
+                assert!(a.event(event));
+            }
+        }
+        assert!(!a.pending);
+        assert!(a.playback_retry_at.is_none());
+        assert!(a.notice.contains("loading failed"));
+        assert!(received.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn late_mpv_events_from_an_old_process_cannot_interrupt_a_loaded_track() {
+        let mut a = app();
+        let current = a.lib.entry(Item::group("song", "abcdefghijk", "Track"));
+        a.lib.current = Some(current.track);
+        a.lib.current_entry_id = Some(current.entry_id);
+        a.pending = true;
+        let request = a.begin_playback_request(current.entry_id);
+        a.mpv_load = MpvLoad::Awaiting(vec![]);
+        assert!(a.event(Event::Audio(json!({
+            "request_id": request.serial, "error": "success", "player_generation": 2,
+            "data": {"playlist_entry_id": 1},
+        }))));
+        assert!(a.event(Event::Audio(json!({
+            "event": "file-loaded", "player_generation": 2, "playlist_entry_id": 1,
+        }))));
+        assert!(!a.event(Event::Audio(json!({
+            "event": "end-file", "player_generation": 1, "playlist_entry_id": 1,
+            "reason": "error", "file_error": "loading failed",
+        }))));
+        assert!(a.playing);
+        assert!(a.playback_retry_at.is_none());
     }
 
     #[test]
