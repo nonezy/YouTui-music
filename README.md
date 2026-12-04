@@ -15,10 +15,10 @@ curl -fsSL https://raw.githubusercontent.com/nonezy/YouTui-music/main/install.sh
 На Arch Linux и CachyOS, Debian и Ubuntu, Fedora установщик ставит недостающие системные зависимости через пакетный менеджер. Для этого может запросить пароль через `sudo`. При необходимости Rust и Deno устанавливаются в каталог пользователя. Установщик собирает плеер для текущей системы и ставит Python-зависимости в отдельное окружение пользователя.
 
 ```sh
-Youtui-music
+youtui
 ```
 
-Если команда не найдена, можно запустить `~/.local/bin/Youtui-music` или добавить `~/.local/bin` в `PATH`. В меню приложений появится **YouTui-music**. Ярлык хранится в `~/.local/share/applications/youtui-music.desktop` или в `$XDG_DATA_HOME/applications`.
+Если команда не найдена, можно запустить `~/.local/bin/youtui` или добавить `~/.local/bin` в `PATH`. Ярлык **YouTui-music** открывает плеер в отдельном терминале. Он хранится в `~/.local/share/applications/youtui-music.desktop` или в `$XDG_DATA_HOME/applications`.
 
 Для обновления повторите команду установки. Медиатека, настройки прокси и остальные настройки сохраняются.
 
@@ -89,7 +89,7 @@ SQLite включена в сборку. Каталог запускается �
 При выключенном явном прокси действуют сетевые настройки системы и стандартные переменные прокси окружения. `MUSIC_UI_PROXY` имеет приоритет над сохранёнными настройками. Пустое значение этой переменной выбирает системный маршрут. Пример разового запуска с HTTP-прокси.
 
 ```sh
-MUSIC_UI_PROXY=http://127.0.0.1:8080 ./target/release/music-ui
+MUSIC_UI_PROXY=http://127.0.0.1:8080 youtui
 ```
 
 С SOCKS5h имена сайтов разрешает прокси. Установленный yt-dlp использует DNS прокси и в режиме SOCKS5. Для запросов каталога через SOCKS нужны Python-зависимости из `requirements.txt`. Для передачи потока через выбранный прокси используйте сборку mpv с [сетевым бэкендом libcurl](https://mpv.io/manual/stable/#network-backend-libcurl).

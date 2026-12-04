@@ -17,10 +17,10 @@ The installer builds the player from source and installs its Python dependencies
 Launch the player from a terminal or select **YouTui-music** in your application menu.
 
 ```sh
-Youtui-music
+youtui
 ```
 
-If your shell cannot find the command, run `~/.local/bin/Youtui-music` or add `~/.local/bin` to `PATH`. The desktop entry is installed at `~/.local/share/applications/youtui-music.desktop` by default, or under `$XDG_DATA_HOME/applications`.
+If your shell cannot find the command, run `~/.local/bin/youtui` or add `~/.local/bin` to `PATH`. The **YouTui-music** desktop entry opens its own terminal. It is installed at `~/.local/share/applications/youtui-music.desktop` by default, or under `$XDG_DATA_HOME/applications`.
 
 Run the same installer to update. The update preserves your library and settings. For a specific version, use the command in its [release notes](https://github.com/nonezy/YouTui-music/releases).
 
@@ -83,7 +83,7 @@ Press `s` and open **Proxy**. Enable it, choose HTTP, HTTPS, SOCKS5, or SOCKS5h,
 The default route follows your system and proxy environment variables. `MUSIC_UI_PROXY` overrides the saved route for the current launch. An empty value selects the system route.
 
 ```sh
-MUSIC_UI_PROXY=http://127.0.0.1:8080 Youtui-music
+MUSIC_UI_PROXY=http://127.0.0.1:8080 youtui
 ```
 
 SOCKS5h resolves hostnames through the proxy. The Python dependencies from `requirements.txt` provide SOCKS support for the catalog. For proxied audio playback, use an mpv build with the libcurl network backend. [mpv network backend](https://mpv.io/manual/stable/#network-backend-libcurl)

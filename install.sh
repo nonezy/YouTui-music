@@ -20,6 +20,23 @@ have() {
     command -v "$1" >/dev/null 2>&1
 }
 
+have_desktop_terminal() {
+    for terminal in xdg-terminal-exec kitty foot alacritty konsole gnome-terminal x-terminal-emulator xterm; do
+        if have "$terminal"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+managed_launcher() {
+    [ -L "$1" ] || return 1
+    case $(readlink "$1") in
+        */youtui-music/releases/install.*/launch) return 0 ;;
+    esac
+    return 1
+}
+
 compiler_ready() {
     printf '#include <sys/types.h>\nint main(void) { return 0; }\n' |
         cc -x c - -o /dev/null >/dev/null 2>&1
@@ -88,6 +105,9 @@ install_system_dependencies() {
     have tar || set -- "$@" tar
     have gzip || set -- "$@" gzip
     have mpv || set -- "$@" mpv
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && ! have_desktop_terminal; then
+        set -- "$@" kitty
+    fi
     for utility in timeout mktemp install readlink; do
         if ! have "$utility"; then
             set -- "$@" coreutils
@@ -203,15 +223,11 @@ install_player() {
     releases_dir=$data_dir/youtui-music/releases
     tools_dir=$data_dir/youtui-music/tools
     managed_deno=$tools_dir/deno
-    launcher=$bin_dir/Youtui-music
+    launcher=$bin_dir/youtui
+    legacy_launcher=$bin_dir/Youtui-music
     desktop_entry=$apps_dir/youtui-music.desktop
 
-    if [ -L "$launcher" ]; then
-        case $(readlink "$launcher") in
-            */youtui-music/releases/install.*/launch) ;;
-            *) fail "Команда $launcher уже занята." ;;
-        esac
-    elif [ -e "$launcher" ]; then
+    if { [ -e "$launcher" ] || [ -L "$launcher" ]; } && ! managed_launcher "$launcher"; then
         fail "Команда $launcher уже занята."
     fi
 
@@ -266,16 +282,46 @@ install_player() {
 set -eu
 launcher_path=$(readlink -f -- "$0")
 release_dir=${launcher_path%/*}
+
+open_terminal() {
+    for terminal in xdg-terminal-exec kitty foot alacritty konsole gnome-terminal x-terminal-emulator xterm; do
+        command -v "$terminal" >/dev/null 2>&1 || continue
+        case "$terminal" in
+            xdg-terminal-exec|gnome-terminal) "$terminal" -- "$@" ;;
+            kitty) "$terminal" --class youtui-music -- "$@" ;;
+            foot) "$terminal" "$@" ;;
+            *) "$terminal" -e "$@" ;;
+        esac && return 0
+    done
+    printf '%s\n' 'YouTui-music: could not open a terminal.' >&2
+    return 1
+}
+
+if [ "${1:-}" = --desktop ]; then
+    shift
+    open_terminal "$launcher_path" --desktop-session "$@"
+    exit
+fi
+
 PATH="$release_dir/venv/bin:${PATH:-/usr/bin:/bin}"
 MUSIC_UI_PYTHON=${MUSIC_UI_PYTHON:-$release_dir/venv/bin/python}
 export PATH MUSIC_UI_PYTHON
+
+if [ "${1:-}" = --desktop-session ]; then
+    shift
+    if ! "$release_dir/music-ui" "$@" && [ -t 0 ]; then
+        printf '\n%s\n' 'Press Enter to close / Нажмите Enter, чтобы закрыть окно.'
+        IFS= read -r ignored || :
+    fi
+    exit 0
+fi
 exec "$release_dir/music-ui" "$@"
 LAUNCHER
     chmod 755 "$release_dir/launch"
 
     launcher_stage=$(mktemp -d "$bin_dir/.youtui-launch.XXXXXXXX")
     desktop_stage=$(mktemp "$apps_dir/.youtui-desktop.XXXXXXXX")
-    ln -s "$release_dir/launch" "$launcher_stage/Youtui-music"
+    ln -s "$release_dir/launch" "$launcher_stage/youtui"
     "$python" - "$launcher" >"$desktop_stage" <<'DESKTOP'
 import sys
 
@@ -292,9 +338,9 @@ print("Type=Application")
 print("Name=YouTui-music")
 print("Comment=Terminal player for YouTube Music")
 print("Comment[ru]=Терминальный плеер YouTube Music")
-print(f'Exec="{quoted}"')
+print(f'Exec="{quoted}" --desktop')
 print("Icon=multimedia-player")
-print("Terminal=true")
+print("Terminal=false")
 print("Categories=AudioVideo;Audio;Player;")
 print("X-YouTuiMusic-Installer=true")
 DESKTOP
@@ -302,15 +348,19 @@ DESKTOP
 
     # Previous releases remain available to instances already running.
     keep_release=1
-    if ! mv -fT "$launcher_stage/Youtui-music" "$launcher"; then
+    if ! mv -fT "$launcher_stage/youtui" "$launcher"; then
         keep_release=0
         fail "Не удалось создать команду $launcher."
     fi
     mv -fT "$desktop_stage" "$desktop_entry"
+    if managed_launcher "$legacy_launcher"; then
+        ln -s "$release_dir/launch" "$launcher_stage/Youtui-music"
+        mv -fT "$launcher_stage/Youtui-music" "$legacy_launcher"
+    fi
 
     printf 'Команда установлена в %s\nЯрлык установлен в %s\n' "$launcher" "$desktop_entry"
     case :${PATH:-}: in
-        *":$bin_dir:"*) printf '%s\n' 'Запустите плеер командой Youtui-music.' ;;
+        *":$bin_dir:"*) printf '%s\n' 'Запустите плеер командой youtui.' ;;
         *) printf 'Для запуска по имени добавьте %s в PATH.\n' "$bin_dir" ;;
     esac
 }
