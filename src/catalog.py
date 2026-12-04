@@ -355,6 +355,20 @@ def dispatch(req):
         return home_shelves(api)
     if op == "library":
         return [item(row, "playlist") for row in api.get_library_playlists(limit=None)]
+    if op == "radio":
+        limit = 20
+        data = api.get_watch_playlist(videoId=key, radio=True, limit=limit)
+        seen = {key}
+        tracks = []
+        for raw in data["tracks"]:
+            video_id = raw.get("videoId")
+            if not video_id or video_id in seen or raw.get("isAvailable") is False:
+                continue
+            seen.add(video_id)
+            tracks.append(item(raw, "song"))
+            if len(tracks) == limit:
+                break
+        return tracks
     if op == "artist":
         data = api.get_artist(key)
         rows = [item(r, "song", {"artists": [{"name": data.get("name"), "id": key}]}) for r in (data.get("songs") or {}).get("results", [])]

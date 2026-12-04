@@ -68,6 +68,7 @@ const PLAYBACK_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
 ];
+const RADIO_HISTORY_SIZE: usize = 50;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Control {
@@ -261,6 +262,7 @@ pub struct App {
     home_req: u64,
     search_req: u64,
     catalog: catalog::Client,
+    radio_req: Option<(u64, QueueEntryId)>,
     play_req: Option<PlaybackRequest>,
     playback_serial: Arc<AtomicU64>,
     pub pending: bool,
@@ -348,6 +350,7 @@ impl App {
             home_req: 0,
             search_req: 0,
             catalog,
+            radio_req: None,
             play_req: None,
             playback_serial,
             pending: false,
@@ -471,6 +474,9 @@ impl App {
     }
     fn account_changed(&mut self, session: Session) {
         self.login_req = None;
+        if self.radio_req.take().is_some() {
+            self.notice.clear();
+        }
         self.cfg.set_session(session);
         self.config();
         self.pages.clear();
@@ -697,7 +703,7 @@ impl App {
 
     fn open(&mut self, item: Item, target: Option<BrowseTarget>) {
         if item.kind == "song" {
-            self.play(item);
+            self.play_selected_track(item);
             return;
         }
         let return_to_player = self.expanded;
@@ -733,6 +739,39 @@ impl App {
         self.play_entry(entry, true);
     }
 
+    fn play_selected_track(&mut self, track: Item) {
+        if self.pages.last().is_some_and(|page| {
+            matches!(
+                page.item.kind.as_str(),
+                "playlist" | "local" | "likes" | "album"
+            )
+        }) {
+            self.play_collection_from(self.index());
+        } else {
+            self.play(track);
+        }
+    }
+
+    fn play_collection_from(&mut self, index: usize) {
+        let mut tracks = self
+            .rows()
+            .into_iter()
+            .skip(index)
+            .filter(|item| item.kind == "song");
+        let Some(first) = tracks.next() else {
+            return;
+        };
+        self.remember_playlist();
+        self.lib.queue.clear();
+        self.past.clear();
+        self.qpos = 0;
+        for track in tracks {
+            self.lib.enqueue(track);
+        }
+        let first = self.lib.entry(first);
+        self.play_entry(first, false);
+    }
+
     fn current_entry(&self) -> Option<QueueEntry> {
         Some(QueueEntry {
             entry_id: self.lib.current_entry_id?,
@@ -741,6 +780,7 @@ impl App {
     }
 
     fn play_entry(&mut self, entry: QueueEntry, remember_previous: bool) {
+        self.radio_req = None;
         if remember_previous
             && let Some(old) = self.current_entry()
             && old.entry_id != entry.entry_id
@@ -968,13 +1008,71 @@ impl App {
     fn command(&self, c: Value) {
         let _ = self.ipc.send(json!({"command":c}));
     }
+    fn play_next_queued(&mut self) -> bool {
+        if self.lib.queue.is_empty() {
+            return false;
+        }
+        let entry = self.lib.queue.remove(0);
+        self.play_entry(entry, true);
+        self.select(self.index());
+        true
+    }
+
     fn next(&mut self) {
-        if !self.lib.queue.is_empty() {
-            let entry = self.lib.queue.remove(0);
-            self.play_entry(entry, true);
-            self.select(self.index());
-        } else {
-            self.notice = self.t("Очередь пуста", "Queue is empty").into()
+        if self.play_next_queued() || self.radio_req.is_some() {
+            return;
+        }
+        if !self.pending
+            && let Some(entry_id) = self.lib.current_entry_id
+            && let Some(track) = &self.lib.current
+            && is_video_id(&track.id)
+        {
+            let id = self.request(Target::Radio(track.id.clone()));
+            self.radio_req = Some((id, entry_id));
+            self.notice = self
+                .t("Подбираем похожие треки…", "Looking for similar tracks…")
+                .into();
+        } else if !self.pending {
+            self.notice = self.t("Очередь пуста", "Queue is empty").into();
+        }
+    }
+
+    fn radio_ready(&mut self, seed: String, result: Result<Vec<CatalogItem>, String>) {
+        self.radio_req = None;
+        if self.play_next_queued() {
+            return;
+        }
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(error) => {
+                let label = self.t("Не удалось включить радио", "Could not start radio");
+                self.notice = format!("{label} · {error}");
+                return;
+            }
+        };
+        let mut seen: HashSet<_> = self
+            .lib
+            .history
+            .iter()
+            .take(RADIO_HISTORY_SIZE)
+            .map(|track| track.id.clone())
+            .collect();
+        seen.insert(seed);
+        for row in rows {
+            if matches!(row, CatalogItem::Track { .. }) {
+                let track = row.view();
+                if is_video_id(&track.id) && seen.insert(track.id.clone()) {
+                    self.lib.enqueue(track);
+                }
+            }
+        }
+        if !self.play_next_queued() {
+            self.notice = self
+                .t(
+                    "YouTube Music не вернул новых треков",
+                    "YouTube Music returned no new tracks",
+                )
+                .into();
         }
     }
     fn prev(&mut self) {
@@ -1095,8 +1193,10 @@ impl App {
         } else if !self.pending {
             if let Some(entry) = self.current_entry() {
                 self.play_entry(entry, false);
-            } else if let Some(track) = self.lib.current.clone().or_else(|| self.action_track()) {
+            } else if let Some(track) = self.lib.current.clone() {
                 self.play(track);
+            } else if let Some(track) = self.action_track() {
+                self.play_selected_track(track);
             }
         }
     }
@@ -1141,9 +1241,6 @@ impl App {
             }
             Control::List => {
                 if let Some(item) = self.selected_catalog_item() {
-                    if matches!(item, CatalogItem::Track { .. }) {
-                        self.remember_playlist();
-                    }
                     self.open(item.view(), item.browse_target());
                 } else if let Some(t) = self.selected() {
                     if self.expanded {
@@ -1156,9 +1253,6 @@ impl App {
                     {
                         self.retry_job()
                     } else {
-                        if t.kind == "song" {
-                            self.remember_playlist();
-                        }
                         let target = match t.kind.as_str() {
                             "playlist" => Some(BrowseTarget::Playlist(t.id.clone())),
                             "album" => Some(BrowseTarget::Album(t.id.clone())),
@@ -1221,27 +1315,12 @@ impl App {
             Control::Create => {
                 self.dialog = Some(Dialog::Text(TextInput::NewPlaylist, String::new()))
             }
-            Control::PlayAll | Control::QueueAll => {
-                let mut rows = self
-                    .rows()
-                    .into_iter()
-                    .filter(|x| x.kind == "song")
-                    .collect::<Vec<_>>();
-                if c == Control::PlayAll && !rows.is_empty() {
-                    self.remember_playlist();
-                    let first = rows.remove(0);
-                    let entries: Vec<_> = rows
-                        .into_iter()
-                        .map(|track| self.lib.entry(track))
-                        .collect();
-                    self.lib.queue.splice(0..0, entries);
-                    self.play(first)
-                } else {
-                    for track in rows {
-                        self.lib.enqueue(track);
-                    }
-                    self.save()
+            Control::PlayAll => self.play_collection_from(0),
+            Control::QueueAll => {
+                for track in self.rows().into_iter().filter(|track| track.kind == "song") {
+                    self.lib.enqueue(track);
                 }
+                self.save();
             }
             _ => {
                 let Some(t) = self.action_track() else {
@@ -1527,6 +1606,13 @@ impl App {
                 }
             }
             Event::Catalog(CatalogResponse { id, target, result }) => match target {
+                Target::Radio(seed)
+                    if self.radio_req.is_some_and(|(request, entry)| {
+                        request == id && Some(entry) == self.lib.current_entry_id
+                    }) =>
+                {
+                    self.radio_ready(seed, result);
+                }
                 Target::Library if id == self.library_req && self.cfg.authenticated() => {
                     self.library_state = result.as_ref().err().cloned().unwrap_or_default();
                     if let Ok(rows) = result {
@@ -2564,6 +2650,133 @@ mod tests {
         assert_eq!(a.lib.queue[0].entry_id, second);
         key(&mut a, 'x');
         assert_eq!(a.lib.queue[0].entry_id, second);
+    }
+
+    #[test]
+    fn a_new_collection_replaces_the_old_queue_and_invalidates_playback() -> anyhow::Result<()> {
+        let mut a = app();
+        let old_track = Item::group("song", "old-track01", "Old playlist");
+        let first = Item::group("song", "new-track01", "New first track");
+        let last = Item::group("song", "new-track02", "New last track");
+        let _source = offline_sources(&mut a, &[&old_track.id, &first.id, &last.id])?;
+        a.play(old_track.clone());
+        let old_request = a.play_req.unwrap();
+        a.past.push(a.current_entry().unwrap());
+        for _ in 0..2200 {
+            a.lib.enqueue(old_track.clone());
+        }
+        a.qpos = 100;
+        a.lib.lists.insert(
+            "New".into(),
+            vec![first.clone(), last.clone(), last.clone()],
+        );
+        a.open(Item::group("local", "New", "New"), None);
+        a.activate(Control::PlayAll);
+
+        assert_eq!(a.lib.current.as_ref(), Some(&first));
+        assert_eq!(a.rows().len(), 3);
+        assert_eq!(a.lib.queue.len(), 2);
+        assert_eq!(a.lib.queue[0].track, last);
+        assert_eq!(a.lib.queue[1].track, last);
+        assert_ne!(a.lib.queue[0].entry_id, a.lib.queue[1].entry_id);
+        assert!(a.past.is_empty());
+        assert_eq!(a.qpos, 0);
+        assert!(!a.event(Event::Source(
+            old_request,
+            Ok(backend::Source::File("old.wav".into()))
+        )));
+
+        a.select(1);
+        a.activate(Control::List);
+        assert_eq!(a.lib.current.as_ref(), Some(&last));
+        assert_eq!(a.lib.queue.len(), 1);
+        assert_eq!(a.lib.queue[0].track, last);
+        a.activate(Control::QueueAll);
+        assert_eq!(a.lib.queue.len(), 4);
+        assert_eq!(a.lib.queue[1].track, first);
+        Ok(())
+    }
+
+    fn offline_sources(a: &mut App, ids: &[&str]) -> anyhow::Result<tempfile::NamedTempFile> {
+        let source = tempfile::NamedTempFile::new()?;
+        std::fs::write(source.path(), b"test audio")?;
+        for id in ids {
+            a.lib.jobs.push(Job {
+                track: Item::group("song", id, id),
+                format: String::new(),
+                dir: PathBuf::new(),
+                status: "Готово".into(),
+                path: Some(source.path().to_owned()),
+                error: String::new(),
+            });
+        }
+        Ok(source)
+    }
+
+    fn radio_event(id: u64, seed: &str, tracks: &[&str]) -> Event {
+        let rows = tracks.iter().map(|id| {
+            json!({"kind":"song","id":id,"title":id,"artist":"","cover":"","aid":"","seconds":0})
+        }).collect::<Vec<_>>();
+        Event::Catalog(CatalogResponse {
+            id,
+            target: Target::Radio(seed.into()),
+            result: Ok(serde_json::from_value(json!(rows)).unwrap()),
+        })
+    }
+
+    #[test]
+    fn radio_deduplicates_tracks_and_ignores_a_response_after_switching() -> anyhow::Result<()> {
+        let mut a = app();
+        let seed = "seed-track1";
+        let _source = offline_sources(&mut a, &[seed, "related0000"])?;
+        a.play(Item::group("song", seed, "Last track"));
+        let previous = a.lib.current_entry_id.unwrap();
+        a.lib
+            .record(Item::group("song", "recenttrack", "Recent track"));
+        a.radio_req = Some((10, previous));
+        assert!(!a.event(radio_event(9, seed, &["related0000"])));
+        assert!(a.event(radio_event(
+            10,
+            seed,
+            &[
+                seed,
+                "recenttrack",
+                "related0000",
+                "related0000",
+                "related0001"
+            ]
+        )));
+        assert_eq!(a.lib.current.as_ref().unwrap().id, "related0000");
+        assert_eq!(a.lib.queue.len(), 1);
+        assert_eq!(a.lib.queue[0].id, "related0001");
+
+        a.radio_req = Some((11, a.lib.current_entry_id.unwrap()));
+        a.lib.lists.insert(
+            "Another".into(),
+            vec![Item::group("song", seed, "A fresh playlist")],
+        );
+        a.open(Item::group("local", "Another", "Another"), None);
+        a.activate(Control::PlayAll);
+        assert!(!a.event(radio_event(11, "related0000", &["related0002"])));
+        assert_eq!(a.lib.current.as_ref().unwrap().id, seed);
+        assert!(a.lib.queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_explicitly_added_track_takes_priority_over_pending_radio() -> anyhow::Result<()> {
+        let mut a = app();
+        let seed = "seed-track1";
+        let _source = offline_sources(&mut a, &[seed, "manualtrack"])?;
+        a.play(Item::group("song", seed, "Last track"));
+        a.radio_req = Some((2, a.lib.current_entry_id.unwrap()));
+        let manual = Item::group("song", "manualtrack", "Manually added");
+        a.lib.enqueue(manual.clone());
+        assert!(a.event(radio_event(2, seed, &["related0000"])));
+        assert_eq!(a.lib.current.as_ref(), Some(&manual));
+        assert!(a.lib.queue.is_empty());
+        assert!(a.radio_req.is_none());
+        Ok(())
     }
 
     #[test]

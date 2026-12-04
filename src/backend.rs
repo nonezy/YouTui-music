@@ -167,10 +167,7 @@ fn downloader(
     language: Language,
 ) -> Result<(Command, String)> {
     ensure!(
-        id.len() == 11
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+        is_video_id(id),
         "{}",
         language.text("Некорректный ID трека", "Invalid track ID")
     );

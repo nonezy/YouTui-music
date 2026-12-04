@@ -104,6 +104,7 @@ pub enum Target {
     Home,
     Search { query: String, filter: SearchFilter },
     Browse(BrowseTarget),
+    Radio(String),
     Library,
 }
 
@@ -115,6 +116,7 @@ impl Target {
             Self::Browse(BrowseTarget::Artist(id)) => ("artist", id, ""),
             Self::Browse(BrowseTarget::Album(id)) => ("album", id, ""),
             Self::Browse(BrowseTarget::Playlist(id)) => ("playlist", id, ""),
+            Self::Radio(id) => ("radio", id, ""),
             Self::Library => ("library", "", ""),
         }
     }
@@ -244,6 +246,7 @@ impl Request {
 
 pub struct Client {
     pages: SyncSender<Request>,
+    radio: SyncSender<Request>,
     artwork: SyncSender<Request>,
     events: Sender<Event>,
 }
@@ -252,14 +255,20 @@ impl Client {
     pub fn spawn(events: Sender<Event>) -> Self {
         Self {
             pages: spawn_workers("ytm-catalog", 1, 16, events.clone()),
+            radio: spawn_workers("ytm-radio", 1, 4, events.clone()),
             artwork: spawn_workers("ytm-artwork", 4, 4, events.clone()),
             events,
         }
     }
 
     pub fn request(&self, id: u64, target: Target, session: Session, language: Language) {
+        let channel = if matches!(target, Target::Radio(_)) {
+            &self.radio
+        } else {
+            &self.pages
+        };
         self.submit(
-            &self.pages,
+            channel,
             Request::Page {
                 id,
                 target,
@@ -408,6 +417,10 @@ mod tests {
             assert_eq!(target.protocol_args(), (endpoint, "fixture", ""));
             assert_eq!(item.view().kind, endpoint);
         }
+        assert_eq!(
+            Target::Radio(items[0].view().id).protocol_args(),
+            ("radio", "fixture", "")
+        );
         Ok(())
     }
 }

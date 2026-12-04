@@ -42,6 +42,8 @@ SQLite is bundled with the build. The catalog uses the Python interpreter in `.v
 
 Press `p` to open the player with a large play button, a separate seek bar, and the queue. When space permits, an audio spectrum appears below the cover. The spectrum requires `pw-dump` and a CAVA build with PipeWire support. It reads the audio stream from the mpv process started by the player.
 
+Playing a playlist replaces the queue. Starting from a track within a playlist queues the tracks that follow it. **Queue all** appends to the current queue. When the queue runs out, the player requests similar tracks from YouTube Music.
+
 After setting up `.venv`, run `./preview-violet.sh`. It builds the current branch and opens it with its own library, settings, and cache under `${XDG_STATE_HOME:-$HOME/.local/state}/youtui-violet-preview`.
 
 ## Language and account
