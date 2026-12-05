@@ -2195,6 +2195,7 @@ fn modal(f: &mut Frame, a: &mut App) {
                 ),
                 a.t("Язык / Language  Русский", "Language  English").into(),
                 a.t("Проверить обновления", "Check for updates").into(),
+                a.t("Установить обновление", "Install update").into(),
                 a.t("Обновить лаунчер", "Update launcher").into(),
                 format!(
                     "{}  {}",
@@ -2206,8 +2207,8 @@ fn modal(f: &mut Frame, a: &mut App) {
                     }
                 ),
             ];
-            let show_status =
-                usize::from(content.height) >= entries.len() + 2 || (8..=9).contains(&a.setting);
+            let show_status = usize::from(content.height) >= entries.len() + 2
+                || (CHECK_UPDATE_SETTING..=UPDATE_LAUNCHER_SETTING).contains(&a.setting);
             let reserved = if show_status { 2 } else { 0 };
             let visible = usize::from(content.height - reserved).min(entries.len());
             let start = (a.setting + 1).saturating_sub(visible);
@@ -2227,7 +2228,12 @@ fn modal(f: &mut Frame, a: &mut App) {
                     }),
             );
             if show_status {
-                settings_status = Some((a.release_message(), a.launcher_message()));
+                let action = if a.setting == INSTALL_UPDATE_SETTING {
+                    a.install_message()
+                } else {
+                    a.launcher_message()
+                };
+                settings_status = Some((a.release_message(), action));
             }
             (a.t("Настройки", "Settings"), String::new())
         }
@@ -2271,7 +2277,7 @@ fn modal(f: &mut Frame, a: &mut App) {
         write(f, line, &format!("{prefix}{label}"), foreground, background);
         a.dialog_hits.push((action, line));
     }
-    if let Some((release, launcher)) = settings_status {
+    if let Some((release, action)) = settings_status {
         text(
             f,
             content.x,
@@ -2285,7 +2291,7 @@ fn modal(f: &mut Frame, a: &mut App) {
             content.x,
             content.bottom() - 1,
             content.width,
-            launcher,
+            action,
             MUTED,
         );
     }

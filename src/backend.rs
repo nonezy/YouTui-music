@@ -34,6 +34,7 @@ pub enum Event {
     Dependencies(String),
     ReleaseChecked(Result<Option<String>, updates::Error>),
     LauncherUpdated(Result<(), updates::Error>),
+    InstallFinished(Result<(), updates::Error>),
     Catalog(CatalogResponse),
     Home(u64, Result<Vec<HomeShelf>, String>),
     Art(String, Option<Artwork>),

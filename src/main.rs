@@ -55,6 +55,10 @@ fn restore() {
     let _ = terminal::disable_raw_mode();
 }
 fn main() -> Result<()> {
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("{APP_NAME} {}", updates::VERSION);
+        return Ok(());
+    }
     let cfg: Config = match fs::read(config_file()) {
         Ok(b) => serde_json::from_slice(&b).context("Settings / Чтение настроек")?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),

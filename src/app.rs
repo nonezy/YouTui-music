@@ -241,6 +241,7 @@ pub struct App {
     pub setting: usize,
     release_status: UpdateStatus<Option<String>>,
     launcher_status: UpdateStatus<()>,
+    install_status: UpdateStatus<()>,
     login_req: Option<u64>,
     home: Vec<HomeShelf>,
     pub home_active: Option<usize>,
@@ -298,9 +299,10 @@ pub const FILTERS: [(&str, &str); 4] = [
 ];
 const PROXY_SETTING: usize = 6;
 const LANGUAGE_SETTING: usize = 7;
-const CHECK_UPDATE_SETTING: usize = 8;
-const UPDATE_LAUNCHER_SETTING: usize = 9;
-const MENU_EFFECTS_SETTING: usize = 10;
+pub(crate) const CHECK_UPDATE_SETTING: usize = 8;
+pub(crate) const INSTALL_UPDATE_SETTING: usize = 9;
+pub(crate) const UPDATE_LAUNCHER_SETTING: usize = 10;
+const MENU_EFFECTS_SETTING: usize = 11;
 const PROXY_SAVE_ROW: usize = 4;
 impl App {
     pub fn new(
@@ -333,6 +335,7 @@ impl App {
             setting: 0,
             release_status: UpdateStatus::Idle,
             launcher_status: UpdateStatus::Idle,
+            install_status: UpdateStatus::Idle,
             login_req: None,
             home: vec![],
             home_active: Some(0),
@@ -413,6 +416,21 @@ impl App {
         });
     }
 
+    fn install_update(&mut self) {
+        if matches!(self.install_status, UpdateStatus::Working) {
+            return;
+        }
+        let Some(tag) = self.available_update().map(str::to_owned) else {
+            self.check_updates();
+            return;
+        };
+        self.install_status = UpdateStatus::Working;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Event::InstallFinished(updates::open_install_terminal(&tag)));
+        });
+    }
+
     pub fn available_update(&self) -> Option<&str> {
         match &self.release_status {
             UpdateStatus::Finished(Ok(Some(tag))) => Some(tag),
@@ -444,6 +462,25 @@ impl App {
             UpdateStatus::Idle => "",
             UpdateStatus::Working => self.t("Обновляем лаунчер…", "Updating the launcher…"),
             UpdateStatus::Finished(Ok(())) => self.t("Лаунчер обновлён", "Launcher updated"),
+            UpdateStatus::Finished(Err(error)) => error.message(self.cfg.language),
+        }
+    }
+
+    pub fn install_message(&self) -> &'static str {
+        match self.install_status {
+            UpdateStatus::Idle if self.available_update().is_some() => self.t(
+                "Enter откроет окно установки",
+                "Press Enter to open the installer",
+            ),
+            UpdateStatus::Idle => "",
+            UpdateStatus::Working => self.t(
+                "Подтвердите установку в новом окне",
+                "Confirm the update in the new window",
+            ),
+            UpdateStatus::Finished(Ok(())) => self.t(
+                "После установки перезапустите плеер",
+                "After installing, restart the player",
+            ),
             UpdateStatus::Finished(Err(error)) => error.message(self.cfg.language),
         }
     }
@@ -1459,6 +1496,7 @@ impl App {
             }
             Event::ReleaseChecked(result) => self.release_status = UpdateStatus::Finished(result),
             Event::LauncherUpdated(result) => self.launcher_status = UpdateStatus::Finished(result),
+            Event::InstallFinished(result) => self.install_status = UpdateStatus::Finished(result),
             Event::WriteError(error) => {
                 self.notice = format!(
                     "{} · {error}",
@@ -1984,6 +2022,7 @@ impl App {
                         self.config();
                     }
                     CHECK_UPDATE_SETTING if k == K::Enter => self.check_updates(),
+                    INSTALL_UPDATE_SETTING if k == K::Enter => self.install_update(),
                     UPDATE_LAUNCHER_SETTING if k == K::Enter => self.update_launcher(),
                     4 => {
                         if k == K::Enter {
@@ -3361,6 +3400,17 @@ mod tests {
         assert_eq!(a.available_update(), Some("v1.2.3"));
 
         a.key(KeyEvent::from(K::Down));
+        terminal.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        assert!(
+            a.dialog_hits
+                .iter()
+                .any(|(action, _)| *action == DialogAction::Row(INSTALL_UPDATE_SETTING))
+        );
+        assert_eq!(a.install_message(), "Press Enter to open the installer");
+        a.event(Event::InstallFinished(Ok(())));
+        assert_eq!(a.install_message(), "After installing, restart the player");
+
+        a.key(KeyEvent::from(K::Down));
         a.event(Event::LauncherUpdated(Ok(())));
         terminal.draw(|frame| crate::ui::draw(frame, &mut a))?;
         let screen = terminal
@@ -3372,6 +3422,7 @@ mod tests {
             .collect::<String>();
         for label in [
             "Check for updates",
+            "Install update",
             "Update launcher",
             "Available v1.2.3",
             "Launcher updated",

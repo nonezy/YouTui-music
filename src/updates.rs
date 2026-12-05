@@ -1,8 +1,15 @@
-use crate::{backend, model::Language};
+use crate::{
+    backend,
+    model::{Language, xdg},
+};
 use serde::Deserialize;
 use std::{
+    env,
+    ffi::OsStr,
     io::{self, Write},
-    process::Command,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::{Command, Stdio},
 };
 
 const RELEASE_API: &str = "https://api.github.com/repos/nonezy/YouTui-music/releases/latest";
@@ -17,6 +24,7 @@ pub enum Error {
     MissingInstallation,
     LauncherConflict,
     LauncherUpdate,
+    InstallWindow,
 }
 
 impl Error {
@@ -40,6 +48,7 @@ impl Error {
                 "Не удалось обновить лаунчер",
                 "Could not update the launcher",
             ),
+            Self::InstallWindow => ("Сбой установщика обновления", "The update installer failed"),
         };
         language.text(ru, en)
     }
@@ -106,13 +115,16 @@ fn newer_version(response: &[u8], current: &str) -> Result<Option<String>, Error
         tag_name: String,
     }
     let release: Release = serde_json::from_slice(response).map_err(|_| Error::InvalidRelease)?;
-    let latest = release
-        .tag_name
+    Ok(is_newer_tag(&release.tag_name, current)?.then_some(release.tag_name))
+}
+
+fn is_newer_tag(tag: &str, current: &str) -> Result<bool, Error> {
+    let latest = tag
         .strip_prefix('v')
         .and_then(version_number)
         .ok_or(Error::InvalidRelease)?;
     let current = version_number(current).ok_or(Error::InvalidRelease)?;
-    Ok((latest > current).then_some(release.tag_name))
+    Ok(latest > current)
 }
 
 pub fn check() -> Result<Option<String>, Error> {
@@ -138,9 +150,11 @@ pub fn update_launcher() -> Result<(), Error> {
     installer
         .write_all(&script)
         .map_err(|_| Error::LauncherUpdate)?;
-    let output = Command::new("sh")
+    let mut command = Command::new("sh");
+    let output = backend::route(&mut command)
         .arg(installer.path())
         .arg("--launcher-only")
+        .env("YOUTUI_LAUNCHER_REFRESH_ONLY", "1")
         .output()
         .map_err(|_| Error::LauncherUpdate)?;
     match output.status.code() {
@@ -148,6 +162,51 @@ pub fn update_launcher() -> Result<(), Error> {
         Some(3) => Err(Error::MissingInstallation),
         Some(4) => Err(Error::LauncherConflict),
         _ => Err(Error::LauncherUpdate),
+    }
+}
+
+fn installed_launcher() -> Result<PathBuf, Error> {
+    let binary = env::current_exe().map_err(|_| Error::MissingInstallation)?;
+    let release = binary.parent().ok_or(Error::MissingInstallation)?;
+    let releases = xdg("XDG_DATA_HOME", ".local/share")
+        .with_file_name("youtui-music")
+        .join("releases")
+        .canonicalize()
+        .map_err(|_| Error::MissingInstallation)?;
+    if binary.file_name() != Some(OsStr::new("music-ui"))
+        || release.parent() != Some(releases.as_path())
+        || !release
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"install."))
+    {
+        return Err(Error::MissingInstallation);
+    }
+    let launcher = release.join("launch");
+    if !launcher
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    {
+        return Err(Error::MissingInstallation);
+    }
+    Ok(launcher)
+}
+
+pub fn open_install_terminal(tag: &str) -> Result<(), Error> {
+    if !is_newer_tag(tag, VERSION)? {
+        return Err(Error::InvalidRelease);
+    }
+    let mut command = Command::new(installed_launcher()?);
+    let status = backend::route(&mut command)
+        .args(["--desktop-upgrade", tag])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| Error::InstallWindow)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::InstallWindow)
     }
 }
 
