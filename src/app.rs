@@ -63,6 +63,19 @@ enum MpvLoad {
     Active(MpvEntry),
 }
 
+#[derive(Clone, Copy)]
+enum SliderKind {
+    Volume { initial: u8 },
+    Seek,
+}
+
+struct SliderDrag {
+    kind: SliderKind,
+    rail: Rect,
+    column: u16,
+    last_seek: Option<(u16, Instant)>,
+}
+
 const PLAYBACK_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
@@ -244,9 +257,11 @@ pub struct App {
     pub playing: bool,
     playback_pid: Option<u32>,
     pub spectrum: [u8; BARS],
-    pub spectrum_visible: bool,
+    pub spectrum_area: Option<Rect>,
     pub position: f64,
     pub duration: f64,
+    slider_drag: Option<SliderDrag>,
+    seek_preview: Option<(f64, Instant)>,
     pub arts: HashMap<String, Artwork>,
     pub native_art: bool,
     pub cell_size: crate::graphics::CellSize,
@@ -285,6 +300,7 @@ const PROXY_SETTING: usize = 6;
 const LANGUAGE_SETTING: usize = 7;
 const CHECK_UPDATE_SETTING: usize = 8;
 const UPDATE_LAUNCHER_SETTING: usize = 9;
+const MENU_EFFECTS_SETTING: usize = 10;
 const PROXY_SAVE_ROW: usize = 4;
 impl App {
     pub fn new(
@@ -335,9 +351,11 @@ impl App {
             playing: false,
             playback_pid: None,
             spectrum: [0; BARS],
-            spectrum_visible: false,
+            spectrum_area: None,
             position: 0.,
             duration: 0.,
+            slider_drag: None,
+            seek_preview: None,
             arts: HashMap::new(),
             native_art: false,
             cell_size: crate::graphics::CellSize::default(),
@@ -454,11 +472,11 @@ impl App {
     fn set_volume(&mut self, value: u8) {
         self.cfg.volume = value.min(100);
         self.command(json!(["set_property", "volume", self.cfg.volume]));
-        self.config();
     }
 
     fn volume(&mut self, delta: i16) {
         self.set_volume((i16::from(self.cfg.volume) + delta).clamp(0, 100) as u8);
+        self.config();
     }
 
     pub fn refresh_account_playlists(&mut self) {
@@ -653,7 +671,7 @@ impl App {
             self.pos[self.tab] = n
         }
     }
-    pub fn scroll(&mut self, down: bool) {
+    pub fn scroll(&mut self, x: u16, y: u16, down: bool) {
         if self.dialog.is_some() {
             if matches!(
                 self.dialog,
@@ -667,6 +685,15 @@ impl App {
             ) {
                 self.dialog_key(if down { K::Down } else { K::Up });
             }
+            return;
+        }
+        if self
+            .hits
+            .iter()
+            .any(|(control, area, _)| *control == Control::Volume && area.contains((x, y).into()))
+        {
+            self.end_slider_drag();
+            self.volume(if down { -1 } else { 1 });
             return;
         }
         let index = self.index();
@@ -724,6 +751,7 @@ impl App {
         self.focus = Control::List;
     }
     fn begin_playback_request(&mut self, entry_id: QueueEntryId) -> PlaybackRequest {
+        self.cancel_seek();
         let request = PlaybackRequest {
             serial: self.id(),
             entry_id,
@@ -732,11 +760,6 @@ impl App {
         self.playback_serial
             .store(request.serial, Ordering::Release);
         request
-    }
-
-    fn play(&mut self, track: Item) {
-        let entry = self.lib.entry(track);
-        self.play_entry(entry, true);
     }
 
     fn play_selected_track(&mut self, track: Item) {
@@ -748,7 +771,7 @@ impl App {
         }) {
             self.play_collection_from(self.index());
         } else {
-            self.play(track);
+            self.start_queue(track, std::iter::empty());
         }
     }
 
@@ -762,13 +785,17 @@ impl App {
             return;
         };
         self.remember_playlist();
+        self.start_queue(first, tracks);
+    }
+
+    fn start_queue(&mut self, first: Item, upcoming: impl Iterator<Item = Item>) {
         self.lib.queue.clear();
         self.past.clear();
         self.qpos = 0;
-        for track in tracks {
+        let first = self.lib.entry(first);
+        for track in upcoming {
             self.lib.enqueue(track);
         }
-        let first = self.lib.entry(first);
         self.play_entry(first, false);
     }
 
@@ -848,6 +875,7 @@ impl App {
         };
         self.mpv_load = MpvLoad::Idle;
         self.playing = false;
+        self.cancel_seek();
         let limit = PLAYBACK_RETRY_DELAYS.len();
         if let Some(&delay) = PLAYBACK_RETRY_DELAYS.get(self.playback_retries) {
             self.resume.get_or_insert((self.position, self.paused));
@@ -889,13 +917,18 @@ impl App {
         }
     }
 
-    pub fn spectrum_source(&self) -> Option<u32> {
-        if self.expanded
-            && self.spectrum_visible
-            && self.dialog.is_none()
-            && self.playing
+    pub fn motion_enabled(&self) -> bool {
+        self.playing
             && !self.paused
-        {
+            && if self.expanded {
+                self.dialog.is_none()
+            } else {
+                self.cfg.menu_effects && matches!(self.dialog, None | Some(Dialog::Settings))
+            }
+    }
+
+    pub fn spectrum_source(&self) -> Option<u32> {
+        if self.spectrum_area.is_some() && self.motion_enabled() {
             self.playback_pid
         } else {
             None
@@ -960,7 +993,14 @@ impl App {
                     let Some(position) = message["data"].as_f64() else {
                         return false;
                     };
-                    let changed = position as u64 != self.position as u64;
+                    let caught_up = !self.dragging_seek()
+                        && self
+                            .seek_preview
+                            .is_some_and(|(target, _)| (target - position).abs() <= 1.);
+                    if caught_up {
+                        self.seek_preview = None;
+                    }
+                    let changed = caught_up || position as u64 != self.position as u64;
                     self.position = position;
                     return changed;
                 }
@@ -992,6 +1032,7 @@ impl App {
                     self.playback_failed(&reason, Instant::now());
                 } else {
                     self.playing = false;
+                    self.cancel_seek();
                     self.pending = false;
                     self.mpv_load = MpvLoad::Idle;
                     self.resume = None;
@@ -1008,18 +1049,18 @@ impl App {
     fn command(&self, c: Value) {
         let _ = self.ipc.send(json!({"command":c}));
     }
-    fn play_next_queued(&mut self) -> bool {
-        if self.lib.queue.is_empty() {
+    fn play_queued(&mut self, index: usize) -> bool {
+        if index >= self.lib.queue.len() {
             return false;
         }
-        let entry = self.lib.queue.remove(0);
+        let entry = self.lib.queue.drain(..=index).next_back().unwrap();
+        self.qpos = self.qpos.saturating_sub(index + 1);
         self.play_entry(entry, true);
-        self.select(self.index());
         true
     }
 
     fn next(&mut self) {
-        if self.play_next_queued() || self.radio_req.is_some() {
+        if self.play_queued(0) || self.radio_req.is_some() {
             return;
         }
         if !self.pending
@@ -1039,7 +1080,7 @@ impl App {
 
     fn radio_ready(&mut self, seed: String, result: Result<Vec<CatalogItem>, String>) {
         self.radio_req = None;
-        if self.play_next_queued() {
+        if self.play_queued(0) {
             return;
         }
         let rows = match result {
@@ -1066,7 +1107,7 @@ impl App {
                 }
             }
         }
-        if !self.play_next_queued() {
+        if !self.play_queued(0) {
             self.notice = self
                 .t(
                     "YouTube Music не вернул новых треков",
@@ -1077,6 +1118,7 @@ impl App {
     }
     fn prev(&mut self) {
         if self.position > 3. {
+            self.seek_preview = None;
             self.command(json!(["seek", 0, "absolute"]));
         } else if let Some(previous) = self.past.pop() {
             if let Some(current) = self.current_entry() {
@@ -1194,7 +1236,8 @@ impl App {
             if let Some(entry) = self.current_entry() {
                 self.play_entry(entry, false);
             } else if let Some(track) = self.lib.current.clone() {
-                self.play(track);
+                let entry = self.lib.entry(track);
+                self.play_entry(entry, false);
             } else if let Some(track) = self.action_track() {
                 self.play_selected_track(track);
             }
@@ -1240,14 +1283,12 @@ impl App {
                 self.focus = Control::List
             }
             Control::List => {
-                if let Some(item) = self.selected_catalog_item() {
+                if self.expanded {
+                    self.play_queued(self.qpos);
+                } else if let Some(item) = self.selected_catalog_item() {
                     self.open(item.view(), item.browse_target());
                 } else if let Some(t) = self.selected() {
-                    if self.expanded {
-                        let entry = self.lib.queue.remove(self.qpos);
-                        self.select(self.qpos);
-                        self.play_entry(entry, true)
-                    } else if self.tab == 3
+                    if self.tab == 3
                         && self.pages.is_empty()
                         && self.lib.jobs[self.index()].status != "Готово"
                     {
@@ -1903,7 +1944,7 @@ impl App {
             },
             Dialog::Settings => match k {
                 K::Up => self.setting = self.setting.saturating_sub(1),
-                K::Down => self.setting = (self.setting + 1).min(UPDATE_LAUNCHER_SETTING),
+                K::Down => self.setting = (self.setting + 1).min(MENU_EFFECTS_SETTING),
                 K::Enter | K::Left | K::Right => match self.setting {
                     0 => {
                         self.dialog = Some(Dialog::Text(
@@ -1938,6 +1979,10 @@ impl App {
                         return;
                     }
                     LANGUAGE_SETTING => self.toggle_language(),
+                    MENU_EFFECTS_SETTING => {
+                        self.cfg.menu_effects = !self.cfg.menu_effects;
+                        self.config();
+                    }
                     CHECK_UPDATE_SETTING if k == K::Enter => self.check_updates(),
                     UPDATE_LAUNCHER_SETTING if k == K::Enter => self.update_launcher(),
                     4 => {
@@ -2154,6 +2199,7 @@ impl App {
     }
 
     pub fn key(&mut self, k: KeyEvent) {
+        self.end_slider_drag();
         let code = k.code;
         if code == K::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             self.quit = true;
@@ -2288,6 +2334,7 @@ impl App {
                 self.show_button_focus = true;
                 self.focus_is_fallback = false;
                 if self.focus == Control::Seek && matches!(code, K::Left | K::Right) {
+                    self.seek_preview = None;
                     self.command(json!([
                         "seek",
                         if code == K::Left { -10 } else { 10 },
@@ -2317,6 +2364,7 @@ impl App {
         }
     }
     pub fn click(&mut self, x: u16, y: u16) {
+        self.end_slider_drag();
         if self.dialog.is_some() {
             if let Some(&(action, _)) = self
                 .dialog_hits
@@ -2338,27 +2386,101 @@ impl App {
             if let Some(n) = n {
                 self.select(n)
             }
-            if c == Control::Seek && r.width > 1 {
-                self.command(json!([
-                    "seek",
-                    100. * (x - r.x) as f64 / (r.width - 1) as f64,
-                    "absolute-percent"
-                ]))
-            }
-            if c == Control::Volume && r.width > 1 {
-                self.set_volume((((x - r.x) as u32 * 100) / u32::from(r.width - 1)) as u8);
+            let slider = match c {
+                Control::Seek if self.playing && self.duration > 0. => Some(SliderKind::Seek),
+                Control::Volume => Some(SliderKind::Volume {
+                    initial: self.cfg.volume,
+                }),
+                _ => None,
+            };
+            if let Some(kind) = slider
+                && r.width > 1
+            {
+                self.slider_drag = Some(SliderDrag {
+                    kind,
+                    rail: r,
+                    column: x,
+                    last_seek: None,
+                });
+                self.drag_slider(x, false);
             }
             self.activate(c)
         }
     }
 
-    pub fn drag_volume(&mut self, x: u16, y: u16) {
-        if self.dialog.is_none()
-            && self.hits.iter().any(|(control, area, _)| {
-                *control == Control::Volume && area.contains((x, y).into())
-            })
+    fn dragging_seek(&self) -> bool {
+        self.slider_drag
+            .as_ref()
+            .is_some_and(|drag| matches!(drag.kind, SliderKind::Seek))
+    }
+
+    fn cancel_seek(&mut self) {
+        if self.dragging_seek() {
+            self.slider_drag = None;
+        }
+        self.seek_preview = None;
+    }
+
+    pub fn playhead(&self) -> f64 {
+        self.seek_preview
+            .map_or(self.position, |(target, _)| target)
+    }
+
+    pub fn tick_sliders(&mut self, now: Instant) -> bool {
+        if let Some(drag) = &self.slider_drag
+            && matches!(drag.kind, SliderKind::Seek)
         {
-            self.click(x, y);
+            if drag
+                .last_seek
+                .is_some_and(|(sent_x, _)| sent_x != drag.column)
+            {
+                self.drag_slider(drag.column, false);
+            }
+        } else if self.seek_preview.is_some_and(|(_, expires)| now >= expires) {
+            self.seek_preview = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn drag_slider(&mut self, x: u16, release: bool) {
+        let Some(drag) = self.slider_drag.as_mut() else {
+            return;
+        };
+        let x = x.clamp(drag.rail.x, drag.rail.right() - 1);
+        drag.column = x;
+        let ratio = f64::from(x - drag.rail.x) / f64::from(drag.rail.width - 1);
+        match drag.kind {
+            SliderKind::Volume { initial } => {
+                let volume = (ratio * 100.).round() as u8;
+                if self.cfg.volume != volume {
+                    self.set_volume(volume);
+                }
+                if release && initial != volume {
+                    self.config();
+                }
+            }
+            SliderKind::Seek => {
+                let now = Instant::now();
+                let target = ratio * self.duration;
+                self.seek_preview = Some((target, now + Duration::from_secs(2)));
+                if drag.last_seek.is_none_or(|(column, sent)| {
+                    column != x
+                        && (release || now.duration_since(sent) >= Duration::from_millis(50))
+                }) {
+                    drag.last_seek = Some((x, now));
+                    self.command(json!(["seek", target, "absolute+exact"]));
+                }
+            }
+        }
+        if release {
+            self.slider_drag = None;
+        }
+    }
+
+    pub fn end_slider_drag(&mut self) {
+        if let Some(drag) = &self.slider_drag {
+            self.drag_slider(drag.column, true);
         }
     }
 }
@@ -2422,6 +2544,135 @@ mod tests {
         key(&mut a, '+');
         assert_eq!(a.cfg.volume, 0);
     }
+
+    #[test]
+    fn slider_drag_captures_the_rail_and_commits_on_release() -> anyhow::Result<()> {
+        for (columns, rows, expanded) in [(80, 24, false), (120, 36, true)] {
+            let mut a = app();
+            a.expanded = expanded;
+            a.playing = true;
+            a.duration = 240.;
+            a.mpv_load = MpvLoad::Active(MpvEntry {
+                generation: 1,
+                id: 2,
+            });
+            let (ipc, commands) = mpsc::channel();
+            a.ipc = ipc;
+            let (store, writes) = mpsc::channel();
+            a.store = store;
+            let mut terminal = Terminal::new(TestBackend::new(columns, rows))?;
+            terminal.draw(|f| crate::ui::draw(f, &mut a))?;
+            let rail =
+                |control: Control| a.hits.iter().find(|(hit, _, _)| *hit == control).unwrap().1;
+            let volume = rail(Control::Volume);
+            let seek = rail(Control::Seek);
+
+            a.click(volume.x, volume.y);
+            a.drag_slider(columns - 1, false);
+            assert_eq!(
+                commands.try_recv()?["command"],
+                json!(["set_property", "volume", 0])
+            );
+            assert_eq!(
+                commands.try_recv()?["command"],
+                json!(["set_property", "volume", 100])
+            );
+            assert!(writes.try_recv().is_err());
+            a.drag_slider(0, true);
+            assert_eq!(
+                commands.try_recv()?["command"],
+                json!(["set_property", "volume", 0])
+            );
+            assert!(matches!(writes.try_recv()?, WriteOp::Config(c) if c.volume == 0));
+            a.drag_slider(columns - 1, false);
+            assert!(commands.try_recv().is_err());
+            assert!(writes.try_recv().is_err());
+
+            a.click(seek.x, seek.y);
+            assert_eq!(
+                commands.try_recv()?["command"],
+                json!(["seek", 0., "absolute+exact"])
+            );
+            a.drag_slider(columns - 1, false);
+            assert_eq!(a.playhead(), a.duration);
+            a.drag_slider(columns - 1, true);
+            assert_eq!(
+                commands.try_recv()?["command"],
+                json!(["seek", 240., "absolute+exact"])
+            );
+            let position = |value| {
+                json!({"event":"property-change","name":"time-pos","data":value,
+                "playlist_entry_id":2,"player_generation":1})
+            };
+            a.playback_event(position(3.));
+            assert_eq!(a.playhead(), 240.);
+            a.playback_event(position(239.5));
+            assert_eq!(a.playhead(), 239.5);
+            assert!(a.seek_preview.is_none());
+            assert!(writes.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_adjusts_volume_one_point_only_over_the_visible_slider() -> anyhow::Result<()> {
+        let mut a = app();
+        a.cfg.volume = 42;
+        a.expanded = true;
+        a.lib.enqueue(Item::group("song", "a", "One"));
+        a.lib.enqueue(Item::group("song", "b", "Two"));
+        let (ipc, commands) = mpsc::channel();
+        a.ipc = ipc;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        terminal.draw(|frame| crate::ui::draw(frame, &mut a))?;
+        let rail = a
+            .hits
+            .iter()
+            .find(|(control, _, _)| *control == Control::Volume)
+            .unwrap()
+            .1;
+        a.scroll(rail.x, rail.y, false);
+        assert_eq!(
+            commands.try_recv()?["command"],
+            json!(["set_property", "volume", 43])
+        );
+        a.scroll(rail.x, rail.y, true);
+        assert_eq!(
+            commands.try_recv()?["command"],
+            json!(["set_property", "volume", 42])
+        );
+        assert_eq!(a.qpos, 0);
+        a.scroll(rail.x, rail.y - 1, true);
+        assert_eq!(a.qpos, 1);
+        a.activate(Control::Settings);
+        a.scroll(rail.x, rail.y, true);
+        assert_eq!(a.setting, 1);
+        assert!(commands.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn finishing_a_track_during_scrubbing_cancels_the_mouse_gesture() {
+        let mut a = app();
+        a.playing = true;
+        a.duration = 180.;
+        a.mpv_load = MpvLoad::Active(MpvEntry {
+            generation: 1,
+            id: 2,
+        });
+        a.hits.push((Control::Seek, Rect::new(0, 0, 20, 1), None));
+        let (ipc, commands) = mpsc::channel();
+        a.ipc = ipc;
+        a.click(19, 0);
+        assert!(commands.try_recv().is_ok());
+        a.playback_event(json!({"event":"end-file", "reason":"eof",
+            "playlist_entry_id":2, "player_generation":1}));
+        a.drag_slider(10, true);
+        assert!(!a.dragging_seek());
+        assert!(a.seek_preview.is_none());
+        assert!(commands.try_recv().is_err());
+    }
+
     #[test]
     fn ignores_delayed_results_for_duplicate_positions_and_old_attempts() {
         let mut a = app();
@@ -2559,7 +2810,7 @@ mod tests {
         a.lib.current_entry_id = Some(current.entry_id);
         a.pending = true;
         a.expanded = true;
-        a.spectrum_visible = true;
+        a.spectrum_area = Some(Rect::new(0, 0, 40, 4));
         let request = a.begin_playback_request(current.entry_id);
         a.mpv_load = MpvLoad::Awaiting(vec![]);
         assert!(a.event(Event::Audio(json!({
@@ -2589,6 +2840,8 @@ mod tests {
         assert_eq!(a.spectrum_source(), None);
         a.paused = false;
         a.expanded = false;
+        assert_eq!(a.spectrum_source(), Some(1234));
+        a.cfg.menu_effects = false;
         assert_eq!(a.spectrum_source(), None);
     }
 
@@ -2659,7 +2912,7 @@ mod tests {
         let first = Item::group("song", "new-track01", "New first track");
         let last = Item::group("song", "new-track02", "New last track");
         let _source = offline_sources(&mut a, &[&old_track.id, &first.id, &last.id])?;
-        a.play(old_track.clone());
+        a.play_selected_track(old_track.clone());
         let old_request = a.play_req.unwrap();
         a.past.push(a.current_entry().unwrap());
         for _ in 0..2200 {
@@ -2725,11 +2978,65 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_track_from_home_search_or_downloads_starts_a_fresh_queue() -> anyhow::Result<()>
+    {
+        let old = Item::group("song", "old-track01", "Old playlist");
+        let single = Item::group("song", "new-track01", "Chosen song");
+        for tab in [0, 1, 3] {
+            let mut a = app();
+            let _file = offline_sources(&mut a, &[&single.id, &old.id])?;
+            a.play_selected_track(old.clone());
+            let old_entry = a.current_entry().unwrap();
+            a.radio_req = Some((42, old_entry.entry_id));
+            a.past.push(old_entry);
+            a.lib.enqueue(old.clone());
+            a.tab = tab;
+            a.lib.record(single.clone());
+            a.results = serde_json::from_value(json!([single]))?;
+            a.activate(Control::List);
+
+            assert_eq!(a.lib.current.as_ref().unwrap().id, single.id);
+            assert!(a.lib.queue.is_empty() && a.past.is_empty());
+            assert!(!a.event(radio_event(42, &old.id, &["related0000"])));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_and_jumping_keep_the_selected_queue_position_identity() -> anyhow::Result<()> {
+        let mut a = app();
+        let track = Item::group("song", "duplicate01", "Same song");
+        let _file = offline_sources(&mut a, &[&track.id])?;
+        a.play_selected_track(track.clone());
+        let current = a.current_entry().unwrap();
+        for _ in 0..4 {
+            a.lib.enqueue(track.clone());
+        }
+        let entries = a.lib.queue.clone();
+        a.pending = false;
+        a.toggle();
+        assert_eq!(a.current_entry(), Some(current.clone()));
+        assert_eq!(a.lib.queue, entries);
+
+        a.expanded = true;
+        a.select(2);
+        a.activate(Control::List);
+        assert_eq!(a.current_entry(), Some(entries[2].clone()));
+        assert_eq!(a.lib.queue, entries[3..]);
+        assert_eq!(a.past, [current]);
+        assert_eq!(a.qpos, 0);
+        a.next();
+        assert_eq!(a.current_entry(), Some(entries[3].clone()));
+        assert!(a.lib.queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn radio_deduplicates_tracks_and_ignores_a_response_after_switching() -> anyhow::Result<()> {
         let mut a = app();
         let seed = "seed-track1";
         let _source = offline_sources(&mut a, &[seed, "related0000"])?;
-        a.play(Item::group("song", seed, "Last track"));
+        a.play_selected_track(Item::group("song", seed, "Last track"));
         let previous = a.lib.current_entry_id.unwrap();
         a.lib
             .record(Item::group("song", "recenttrack", "Recent track"));
@@ -2768,7 +3075,7 @@ mod tests {
         let mut a = app();
         let seed = "seed-track1";
         let _source = offline_sources(&mut a, &[seed, "manualtrack"])?;
-        a.play(Item::group("song", seed, "Last track"));
+        a.play_selected_track(Item::group("song", seed, "Last track"));
         a.radio_req = Some((2, a.lib.current_entry_id.unwrap()));
         let manual = Item::group("song", "manualtrack", "Manually added");
         a.lib.enqueue(manual.clone());
@@ -2831,7 +3138,7 @@ mod tests {
         a.store = writer;
 
         key(&mut a, 'r');
-        a.scroll(true);
+        a.scroll(0, 0, true);
         assert_eq!(a.selected().unwrap().id, "A");
         // A selection change from any source must still leave the dialog bound to A.
         a.select(3);
@@ -3132,6 +3439,193 @@ mod tests {
     }
 
     #[test]
+    fn spectrum_is_visible_on_empty_search_and_behind_populated_results() -> anyhow::Result<()> {
+        for (columns, rows) in [(80, 24), (120, 36)] {
+            let mut a = app();
+            a.tab = 1;
+            a.playing = true;
+            a.playback_pid = Some(42);
+            a.search_state = "Enter a search term".into();
+            let mut term = Terminal::new(TestBackend::new(columns, rows))?;
+            for count in [0, 20] {
+                a.results = serde_json::from_value(json!((0..count).map(|id| json!({
+                    "kind":"song", "id":id.to_string(), "title":"猫 Echo", "artist":"Wide Artist",
+                    "aid":"artist", "cover":"", "seconds":84,
+                })).collect::<Vec<_>>()))?;
+                a.spectrum = [0; BARS];
+                let mut scene = None;
+                term.draw(|f| crate::ui::render(f, &mut a, &mut scene, true))?;
+                let quiet = term.backend().buffer().clone();
+                let hits = a.hits.clone();
+                a.spectrum = [90; BARS];
+                term.draw(|f| crate::ui::render(f, &mut a, &mut scene, false))?;
+                let active = term.backend().buffer();
+                assert_eq!(hits, a.hits);
+                let mut bars = 0;
+                let mut wide_text = 0;
+                for y in 0..rows {
+                    for x in 0..columns {
+                        if quiet[(x, y)].symbol() == "猫" {
+                            wide_text += 1;
+                            assert_eq!(quiet[(x + 1, y)], active[(x + 1, y)]);
+                        }
+                        if quiet[(x, y)] != active[(x, y)] {
+                            assert_eq!(quiet[(x, y)].symbol(), " ");
+                            bars += 1;
+                        }
+                    }
+                }
+                assert!(
+                    bars >= 30,
+                    "{columns}x{rows}, {count} results: {bars} bar cells"
+                );
+                assert!(count == 0 || wide_text > 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn menu_bars_fill_empty_space_inside_clickable_collection_cards() -> anyhow::Result<()> {
+        let mut a = app();
+        a.playing = true;
+        a.playback_pid = Some(42);
+        for id in ["A", "B", "C", "D"] {
+            a.lib.recent_playlists.push(Item::group("playlist", id, id));
+            a.lib.lists.insert(id.into(), Vec::new());
+        }
+        let mut term = Terminal::new(TestBackend::new(120, 36))?;
+        for tab in [0, 2] {
+            a.tab = tab;
+            a.spectrum = [0; BARS];
+            let mut scene = None;
+            term.draw(|f| crate::ui::render(f, &mut a, &mut scene, true))?;
+            let quiet = term.backend().buffer().clone();
+            let hits = a.hits.clone();
+            a.spectrum = [100; BARS];
+            term.draw(|f| crate::ui::render(f, &mut a, &mut scene, false))?;
+            let active = term.backend().buffer();
+            assert_eq!(hits, a.hits);
+            let mut lit_cards = 0;
+            for (_, area, _) in hits
+                .iter()
+                .filter(|(control, _, _)| *control == Control::List)
+            {
+                let mut bars = 0;
+                for y in area.y..area.bottom() {
+                    for x in area.x..area.right() {
+                        if quiet[(x, y)] != active[(x, y)] {
+                            assert_eq!(quiet[(x, y)].symbol(), " ");
+                            bars += 1;
+                        }
+                    }
+                }
+                if bars >= 3 {
+                    lit_cards += 1;
+                }
+            }
+            assert!(
+                lit_cards >= 2,
+                "tab {tab}: only {lit_cards} transparent cards"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn menu_motion_updates_only_background_and_turns_off_live() -> anyhow::Result<()> {
+        let mut a = app();
+        let (writer, writes) = mpsc::channel();
+        a.store = writer;
+        a.playing = true;
+        a.playback_pid = Some(42);
+        let mut term = Terminal::new(TestBackend::new(80, 24))?;
+        let mut scene = None;
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, true))?;
+        let quiet = term.backend().buffer().clone();
+        let hits = a.hits.clone();
+        assert_eq!(a.spectrum_source(), Some(42));
+        // One active bin has its own column. Its gutter and silent neighbour
+        // stay empty, and fractional heights use the same eighth-block as the player.
+        let area = a.spectrum_area.unwrap();
+        let bottom = area.bottom() - 1;
+        a.spectrum[0] = 50;
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, false))?;
+        let single = term.backend().buffer();
+        assert_eq!(single[(area.x, bottom)].symbol(), "█");
+        assert_eq!(single[(area.x + 1, bottom)], quiet[(area.x + 1, bottom)]);
+        assert_eq!(single[(area.x + 2, bottom)], quiet[(area.x + 2, bottom)]);
+        let height = area.height.div_ceil(2).min(16);
+        assert_eq!(
+            single[(area.x, area.bottom() - height.div_ceil(2))].symbol(),
+            if height.is_multiple_of(2) {
+                "█"
+            } else {
+                "▄"
+            }
+        );
+        a.spectrum = [100; BARS];
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, false))?;
+        let active = term.backend().buffer();
+        assert_ne!(*active, quiet);
+        assert_eq!(a.hits, hits);
+        for (lit, base) in active.content().iter().zip(quiet.content()) {
+            if lit != base {
+                assert_eq!(base.symbol(), " ");
+                assert_eq!(lit.bg, base.bg);
+                assert!(matches!(
+                    lit.symbol(),
+                    "█" | "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇"
+                ));
+            }
+        }
+        for (control, rect, _) in &hits {
+            if *control == Control::List {
+                continue;
+            }
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    assert_eq!(active[(x, y)], quiet[(x, y)]);
+                }
+            }
+        }
+        a.spectrum = [0; BARS];
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, false))?;
+        assert_eq!(*term.backend().buffer(), quiet);
+
+        key(&mut a, 's');
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, true))?;
+        let dialog_rows = a.dialog_hits.clone();
+        let quiet_dialog = term.backend().buffer().clone();
+        assert_eq!(a.spectrum_source(), Some(42));
+        a.spectrum = [100; BARS];
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, false))?;
+        let active_dialog = term.backend().buffer().clone();
+        assert_ne!(active_dialog, quiet_dialog);
+        assert_eq!(dialog_rows, a.dialog_hits);
+        for (_, area) in &dialog_rows {
+            for x in area.x..area.right() {
+                assert_eq!(active_dialog[(x, area.y)], quiet_dialog[(x, area.y)]);
+            }
+        }
+        click_dialog_action(&mut a, DialogAction::Row(MENU_EFFECTS_SETTING));
+        let WriteOp::Config(config) = writes.try_recv()? else {
+            panic!("expected saved config");
+        };
+        assert!(!config.menu_effects);
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, true))?;
+        assert!(scene.is_none() && a.spectrum_source().is_none());
+        assert_ne!(term.backend().buffer(), &active_dialog);
+        click_dialog_action(&mut a, DialogAction::Row(MENU_EFFECTS_SETTING));
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, true))?;
+        assert_eq!(a.spectrum_source(), Some(42));
+        a.key(KeyEvent::from(K::Esc));
+        term.draw(|f| crate::ui::render(f, &mut a, &mut scene, true))?;
+        assert!(a.playing && a.dialog.is_none() && scene.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn proxy_settings_validate_and_save_only_after_confirmation() -> anyhow::Result<()> {
         let mut a = app();
         let (writer, writes) = mpsc::channel();
@@ -3205,7 +3699,7 @@ mod tests {
         a.lib.enqueue(Item::group("song", "a", "Track A"));
         a.lib.enqueue(Item::group("song", "b", "Track B"));
         a.activate(Control::Settings);
-        a.scroll(true);
+        a.scroll(0, 0, true);
         assert_eq!((a.setting, a.qpos), (1, 0));
 
         let initial = a.cfg.cover_mode;

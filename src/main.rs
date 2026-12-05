@@ -111,11 +111,16 @@ fn main() -> Result<()> {
     // A terminal hangup can leave Crossterm blocked inside its input reader.
     // Keep shutdown and the library writer independent of that reader.
     let (input_tx, input_rx) = mpsc::sync_channel(32);
+    let ui_thread = std::thread::current();
     std::thread::spawn(move || {
         loop {
             let event = event::read();
             let failed = event.is_err();
-            if input_tx.send(event).is_err() || failed {
+            if input_tx.send(event).is_err() {
+                break;
+            }
+            ui_thread.unpark();
+            if failed {
                 break;
             }
         }
@@ -127,6 +132,7 @@ fn main() -> Result<()> {
     a.pump();
     a.check_updates();
     let mut spectrum = spectrum::Spectrum::new();
+    let mut static_scene = None;
     let outcome = (|| -> Result<()> {
         let mut dirty = true;
         while !a.quit && !interrupted.load(Ordering::Relaxed) && io::stdout().is_terminal() {
@@ -135,6 +141,7 @@ fn main() -> Result<()> {
             }
             let now = Instant::now();
             a.run_playback_retry(now);
+            dirty |= a.tick_sliders(now);
             dirty |= a.art_retry_due(now);
             let source = a.spectrum_source();
             spectrum.update(source);
@@ -143,33 +150,42 @@ fn main() -> Result<()> {
             } else {
                 Some([0; spectrum::BARS])
             };
-            if let Some(levels) = levels
-                && a.spectrum != levels
-            {
+            let motion = levels.is_some_and(|levels| {
+                let changed = a.spectrum != levels;
                 a.spectrum = levels;
-                dirty = true;
-            }
-            if dirty {
-                term.draw(|f| ui::draw(f, &mut a))?;
-                graphics.sync(io::stdout().lock(), &a.art_placements, &a.arts, a.cell_size)?;
+                changed
+            });
+            if dirty || motion {
+                term.draw(|f| ui::render(f, &mut a, &mut static_scene, dirty))?;
+                if dirty {
+                    graphics.sync(io::stdout().lock(), &a.art_placements, &a.arts, a.cell_size)?;
+                }
                 dirty = false
             }
-            match input_rx.recv_timeout(Duration::from_millis(35)) {
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match input_rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Audio frames and terminal input wake this thread as soon as they're ready.
+                    // The timeout services mpv events, artwork and retry timers when idle.
+                    std::thread::park_timeout(
+                        Duration::from_millis(35).saturating_sub(now.elapsed()),
+                    );
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
                 Ok(event) => {
                     match event? {
                         Input::Key(k) if k.kind != KeyEventKind::Release => a.key(k),
                         Input::Mouse(m) => match m.kind {
                             MouseEventKind::Down(MouseButton::Left) => a.click(m.column, m.row),
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                a.drag_volume(m.column, m.row)
+                                a.drag_slider(m.column, false)
                             }
-                            MouseEventKind::ScrollDown => a.scroll(true),
-                            MouseEventKind::ScrollUp => a.scroll(false),
+                            MouseEventKind::Up(MouseButton::Left) => a.drag_slider(m.column, true),
+                            MouseEventKind::ScrollDown => a.scroll(m.column, m.row, true),
+                            MouseEventKind::ScrollUp => a.scroll(m.column, m.row, false),
                             _ => continue,
                         },
                         Input::Resize(..) => {
+                            a.end_slider_drag();
                             a.cell_size = graphics::CellSize::detect();
                             graphics.clear(io::stdout().lock())?;
                         }
@@ -181,6 +197,7 @@ fn main() -> Result<()> {
         }
         Ok(())
     })();
+    a.end_slider_drag();
     drop(spectrum);
     // Ratatui 0.29 writes to stderr on cursor-restore failure. After a
     // hangup stderr may be the same dead PTY, so skip that destructor at exit.

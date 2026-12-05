@@ -10,7 +10,27 @@ use std::{
 
 pub const BARS: usize = 36;
 type Frame = [u8; BARS];
-type Latest = Arc<Mutex<Option<Frame>>>;
+struct Output {
+    ui: thread::Thread,
+    frame: Mutex<(Frame, bool)>,
+}
+
+impl Output {
+    fn publish(&self, frame: Frame) {
+        if let Ok(mut state) = self.frame.lock()
+            && state.0 != frame
+        {
+            *state = (frame, true);
+            drop(state);
+            self.ui.unpark();
+        }
+    }
+
+    fn take(&self) -> Option<Frame> {
+        let mut state = self.frame.lock().ok()?;
+        std::mem::take(&mut state.1).then_some(state.0)
+    }
+}
 
 pub struct Spectrum {
     pid: Option<u32>,
@@ -34,28 +54,31 @@ impl Spectrum {
     }
 
     pub fn levels(&mut self) -> Option<Frame> {
-        self.worker.as_ref()?.latest.lock().ok()?.take()
+        self.worker.as_ref()?.output.take()
     }
 }
 
 struct Worker {
     cancel: Option<UnixStream>,
     thread: Option<JoinHandle<()>>,
-    latest: Latest,
+    output: Arc<Output>,
 }
 
 impl Worker {
     fn start(pid: u32) -> io::Result<Self> {
         let (cancel, stop) = UnixStream::pair()?;
-        let latest = Latest::default();
-        let output = latest.clone();
+        let output = Arc::new(Output {
+            ui: thread::current(),
+            frame: Mutex::new(([0; BARS], true)),
+        });
+        let publisher = output.clone();
         let thread = thread::Builder::new()
             .name("spectrum".into())
-            .spawn(move || run(pid, &stop, &output))?;
+            .spawn(move || run(pid, &stop, &publisher))?;
         Ok(Self {
             cancel: Some(cancel),
             thread: Some(thread),
-            latest,
+            output,
         })
     }
 }
@@ -69,22 +92,20 @@ impl Drop for Worker {
     }
 }
 
-fn run(pid: u32, stop: &UnixStream, latest: &Latest) {
-    let mut retry = Duration::from_millis(650);
+fn run(pid: u32, stop: &UnixStream, output: &Output) {
+    let mut retry = Duration::from_millis(120);
     loop {
         if let Some(serial) = discover_stream(pid, stop) {
             let started = Instant::now();
-            if let Err(error) = capture(serial, stop, latest)
+            if let Err(error) = capture(serial, stop, output)
                 && error.kind() == io::ErrorKind::NotFound
             {
                 return;
             }
             // Forget the previous stream's final frame across interruptions.
-            if let Ok(mut frame) = latest.lock() {
-                *frame = Some([0; BARS]);
-            }
+            output.publish([0; BARS]);
             if started.elapsed() > Duration::from_secs(2) {
-                retry = Duration::from_millis(650);
+                retry = Duration::from_millis(120);
             }
         }
         if poll(stop, None, Some(retry)).unwrap_or(Ready::Stopped) == Ready::Stopped {
@@ -157,59 +178,183 @@ fn stream_serial(graph: &Value, pid: u32) -> Option<u64> {
     (serials.next().is_none()).then_some(serial)
 }
 
-fn capture(serial: u64, stop: &UnixStream, latest: &Latest) -> io::Result<()> {
+const RATE: usize = 48_000;
+const HOP: usize = RATE / 120;
+const HOP_BYTES: usize = HOP * 2 * size_of::<i32>();
+const TARGET_PROPS: &str =
+    "{ node.dont-fallback = true node.dont-reconnect = true node.dont-move = true }";
+
+// A causal, constant-peak-gain bandpass per frequency. Use a broader passband
+// on the low notes: a narrow 45 Hz filter takes several cycles to settle.
+struct Band {
+    gain: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 2],
+    z2: [f32; 2],
+    displayed: f32,
+}
+
+impl Band {
+    fn new(index: usize) -> Self {
+        let frequency = 45.0 * (16_000.0_f32 / 45.0).powf(index as f32 / (BARS - 1) as f32);
+        let omega = std::f32::consts::TAU * frequency / RATE as f32;
+        let q = (frequency / 90.0).clamp(1.0, 5.0);
+        let alpha = omega.sin() / (2.0 * q);
+        let scale = 1.0 / (1.0 + alpha);
+        Self {
+            gain: alpha * scale,
+            a1: -2.0 * omega.cos() * scale,
+            a2: (1.0 - alpha) * scale,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+            displayed: 0.0,
+        }
+    }
+
+    fn level(&mut self, pcm: &[[f32; 2]; HOP]) -> u8 {
+        let mut peak = 0.0_f32;
+        for sample in pcm {
+            for (ch, &input) in sample.iter().enumerate() {
+                let x = self.gain * input;
+                let y = x + self.z1[ch];
+                self.z1[ch] = self.z2[ch] - self.a1 * y;
+                self.z2[ch] = -x - self.a2 * y;
+                peak = peak.max(y.abs());
+            }
+        }
+        // Flush the filter's inaudible tail before its state becomes subnormal.
+        if peak < 1e-14 {
+            self.z1 = [0.0; 2];
+            self.z2 = [0.0; 2];
+        }
+        // Map -60..-3 dBFS to the display. Attack within this hop, then fall
+        // by a full scale in 80 ms so a second drum hit remains distinct.
+        let level = ((20.0 * peak.max(0.001).log10() + 60.0) * (100.0 / 57.0)).clamp(0.0, 100.0);
+        let release = 100.0 * HOP as f32 / (0.080 * RATE as f32);
+        self.displayed = level.max(self.displayed - release);
+        self.displayed.round() as u8
+    }
+}
+
+fn analyze(bands: &mut [Band; BARS], bytes: &[u8; HOP_BYTES]) -> Frame {
+    // Separate stereo filters retain the energy in out-of-phase material.
+    let mut pcm = [[0.0; 2]; HOP];
+    for (sample, stereo) in pcm.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        for (channel, word) in sample.iter_mut().zip(stereo.as_chunks::<4>().0) {
+            *channel = i32::from_ne_bytes(*word) as f32 / 2_147_483_648.0;
+        }
+    }
+    std::array::from_fn(|index| bands[index].level(&pcm))
+}
+
+fn capture(serial: u64, stop: &UnixStream, output: &Output) -> io::Result<()> {
+    // Some releases of pw-cat do not accept --raw. Detect support by the
+    // arrival of PCM, so those installations can keep using the CAVA backend.
+    let recorder = Process::start(Command::new("pw-cat").args([
+        "--record",
+        "--raw",
+        "--format",
+        "s32",
+        "--channels",
+        "2",
+        "--rate",
+        "48000",
+        "--latency",
+        "256",
+        "--properties",
+        TARGET_PROPS,
+        "--target",
+        &serial.to_string(),
+        "-",
+    ]));
+    if let Ok((_recorder, mut stdout)) = recorder {
+        let mut bands = std::array::from_fn(Band::new);
+        let mut bytes = [0; HOP_BYTES * 8];
+        let mut filled = 0;
+        let mut received = false;
+        let mut latest = None;
+        loop {
+            // Drain any backlog before publishing. Following a scheduler stall
+            // the display must resume at the current hop, not replay old PCM.
+            let wait = if latest.is_some() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(2)
+            };
+            match poll(stop, Some(&stdout), Some(wait))? {
+                Ready::Stopped => return Ok(()),
+                Ready::Timeout => match latest.take() {
+                    Some(frame) => {
+                        output.publish(frame);
+                        continue;
+                    }
+                    None => break,
+                },
+                Ready::Output => {}
+            }
+            let count = stdout.read(&mut bytes[filled..])?;
+            if count == 0 {
+                break;
+            }
+            filled += count;
+            let (hops, tail) = bytes[..filled].as_chunks::<HOP_BYTES>();
+            let used = filled - tail.len();
+            for samples in hops {
+                latest = Some(analyze(&mut bands, samples));
+                received = true;
+            }
+            bytes.copy_within(used..filled, 0);
+            filled -= used;
+        }
+        if received {
+            return Ok(());
+        }
+    }
+    capture_cava(serial, stop, output)
+}
+
+fn capture_cava(serial: u64, stop: &UnixStream, output: &Output) -> io::Result<()> {
     let mut config = tempfile::NamedTempFile::new()?;
     write!(
         config,
-        "[general]\nframerate = 24\nbars = {BARS}\n\
+        "[general]\nframerate = 100\nbars = {BARS}\n\
          [input]\nmethod = pipewire\nsource = {serial}\nactive = 1\nvirtual = 0\n\
-         [output]\nmethod = raw\nraw_target = /dev/stdout\ndata_format = ascii\nascii_max_range = 100\nchannels = mono\n"
+         [smoothing]\nnoise_reduction = 8\n\
+         [output]\nmethod = raw\nraw_target = /dev/stdout\ndata_format = binary\nbit_format = 8\nchannels = mono\n"
     )?;
     config.flush()?;
-    let (_child, mut stdout) =
-        Process::start(Command::new("cava").arg("-p").arg(config.path()).env(
-            "PIPEWIRE_PROPS",
-            "{ node.dont-fallback = true node.dont-reconnect = true node.dont-move = true }",
-        ))?;
-    let mut chunk = [0; 1024];
-    let mut line = Vec::with_capacity(BARS * 4 + 2);
-    let mut malformed = false;
+    let (_child, mut stdout) = Process::start(
+        Command::new("cava")
+            .arg("-p")
+            .arg(config.path())
+            .env("PIPEWIRE_PROPS", TARGET_PROPS),
+    )?;
+    // Keep only the newest complete frame if several arrive between reads.
+    let mut bytes = [0; BARS * 32];
+    let mut filled = 0;
     while poll(stop, Some(&stdout), Some(Duration::from_secs(3)))? == Ready::Output {
-        let count = stdout.read(&mut chunk)?;
+        let count = stdout.read(&mut bytes[filled..])?;
         if count == 0 {
             break;
         }
-        for part in chunk[..count].split_inclusive(|&byte| byte == b'\n') {
-            if line.len() + part.len() <= BARS * 4 + 2 && !malformed {
-                line.extend_from_slice(part);
-            } else {
-                malformed = true;
-            }
-            if part.last() == Some(&b'\n') {
-                if !malformed
-                    && let Some(levels) = parse_frame(&line)
-                    && let Ok(mut frame) = latest.lock()
-                {
-                    *frame = Some(levels);
-                }
-                line.clear();
-                malformed = false;
-            }
+        filled += count;
+        let (newest, used) = latest_complete_frame(&bytes[..filled]);
+        if let Some(newest) = newest {
+            output.publish(newest);
+            bytes.copy_within(used..filled, 0);
+            filled -= used;
         }
     }
     Ok(())
 }
 
-fn parse_frame(line: &[u8]) -> Option<Frame> {
-    let mut values = std::str::from_utf8(line)
-        .ok()?
-        .trim_end()
-        .split_terminator(';');
-    let mut frame = [0; BARS];
-    for level in &mut frame {
-        *level = values.next()?.parse::<u8>().ok()?.min(100);
-    }
-    values.next().is_none().then_some(frame)
+fn latest_complete_frame(bytes: &[u8]) -> (Option<Frame>, usize) {
+    let (frames, _) = bytes.as_chunks::<BARS>();
+    let latest = frames
+        .last()
+        .map(|frame| frame.map(|value| ((u16::from(value) * 100 + 127) / 255) as u8));
+    (latest, frames.len() * BARS)
 }
 
 struct Process(Child);
@@ -304,11 +449,68 @@ mod tests {
     }
 
     #[test]
-    fn accepts_complete_raw_frames_only() {
-        let line = format!("{}55;101;\n", "0;".repeat(BARS - 2));
-        let frame = parse_frame(line.as_bytes()).unwrap();
-        assert_eq!(&frame[BARS - 2..], &[55, 100]);
-        assert!(parse_frame("0;".repeat(BARS - 1).as_bytes()).is_none());
-        assert!(parse_frame("0;".repeat(BARS + 1).as_bytes()).is_none());
+    fn binary_frames_skip_backlog_and_preserve_an_incomplete_tail() {
+        let mut bytes = vec![255; BARS];
+        bytes.extend([128; BARS]);
+        bytes.extend([0, 255]);
+        assert_eq!(latest_complete_frame(&bytes[..BARS - 1]), (None, 0));
+        let (frame, used) = latest_complete_frame(&bytes);
+        assert_eq!(frame, Some([50; BARS]));
+        assert_eq!(used, BARS * 2);
+        bytes.drain(..used);
+        bytes.extend([128; BARS - 2]);
+        let (frame, used) = latest_complete_frame(&bytes);
+        assert_eq!(used, BARS);
+        assert_eq!(&frame.unwrap()[..3], &[0, 100, 50]);
+    }
+
+    fn stereo_tone(hop: usize, frequency: f32, amplitude: f32) -> [u8; HOP_BYTES] {
+        let mut bytes = [0; HOP_BYTES];
+        for (index, stereo) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let t = (hop * HOP + index) as f32 / RATE as f32;
+            let wave = (std::f32::consts::TAU * t * frequency).sin();
+            let sample = (wave * amplitude * i32::MAX as f32) as i32;
+            // Opposite phase must remain visible just like an ordinary stereo mix.
+            stereo[..4].copy_from_slice(&sample.to_ne_bytes());
+            stereo[4..].copy_from_slice(&(-sample).to_ne_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn tones_attack_within_one_hop_and_preserve_frequency_and_loudness() {
+        for (index, frequency) in [(4, 88.0), (18, 925.0), (27, 4_180.0)] {
+            let mut bands = std::array::from_fn(Band::new);
+            let quiet = analyze(&mut bands, &stereo_tone(0, frequency, 0.008));
+            assert!(
+                (10..40).contains(&quiet[index]),
+                "{frequency} Hz: {quiet:?}"
+            );
+            let loud = analyze(&mut bands, &stereo_tone(1, frequency, 0.5));
+            assert!(loud[index] > 80, "{frequency} Hz: {loud:?}");
+            let settled = analyze(&mut bands, &stereo_tone(2, frequency, 0.5));
+            assert!(settled[index] >= *settled.iter().max().unwrap() - 1);
+            let mut tail = [0; BARS];
+            for _ in 0..15 {
+                tail = analyze(&mut bands, &[0; HOP_BYTES]);
+            }
+            assert_eq!(tail, [0; BARS], "{frequency} Hz");
+        }
+    }
+
+    #[test]
+    fn receiver_skips_stale_frames_and_unchanged_silence() {
+        let output = Output {
+            frame: Mutex::new(([0; BARS], true)),
+            ui: thread::current(),
+        };
+        assert_eq!(output.take(), Some([0; BARS]));
+        output.publish([0; BARS]);
+        assert_eq!(output.take(), None);
+        output.publish([60; BARS]);
+        output.publish([80; BARS]);
+        assert_eq!(output.take(), Some([80; BARS]));
+        output.publish([0; BARS]);
+        assert_eq!(output.take(), Some([0; BARS]));
     }
 }

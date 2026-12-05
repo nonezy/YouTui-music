@@ -1,18 +1,5 @@
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M2 10v3" />
-  <path d="M6 6v11" />
-  <path d="M10 3v18" />
-  <path d="M14 8v7" />
-  <path d="M18 5v13" />
-  <path d="M22 10v3" />
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 32 32" color="#C6BDD9">
+  <g fill="none" stroke="currentColor" stroke-width="3.1" stroke-linecap="round">
+    <path d="M4.5 14v4m5.75-8.8v14m5.75-20v25m5.75-18v12m5.75-9v5"/>
+  </g>
 </svg>

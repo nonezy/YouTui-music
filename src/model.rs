@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU16,
@@ -274,6 +274,7 @@ pub struct Config {
     pub dir: PathBuf,
     pub format: String,
     pub cover_mode: CoverMode,
+    pub menu_effects: bool,
     pub proxy: ProxyConfig,
 }
 impl Default for Config {
@@ -282,6 +283,7 @@ impl Default for Config {
             dir: xdg("XDG_DATA_HOME", ".local/share").join("audio"),
             format: "original".into(),
             cover_mode: CoverMode::Hd,
+            menu_effects: true,
             volume: 100,
             language: Language::default(),
             audio_device: "auto".into(),
@@ -389,9 +391,84 @@ impl ProxyConfig {
     }
 }
 
+// Before playlist playback replaced the queue, each Play All inserted a batch
+// of freshly allocated entry IDs in front of older batches. Manual appends
+// made afterwards have newer IDs at the tail.
+fn stacked_playlist_range(queue: &[QueueEntry]) -> Option<std::ops::Range<usize>> {
+    const MATCH: usize = 5;
+    let ascending = |a: &QueueEntry, b: &QueueEntry| a.entry_id.0 < b.entry_id.0;
+    let head = queue.chunk_by(ascending).next()?;
+    if head.len() < MATCH || head.len() == queue.len() || head[0].entry_id.0 == 0 {
+        return None;
+    }
+    let head_max = head.last()?.entry_id.0;
+    let end = queue.iter().rposition(|e| e.entry_id.0 <= head_max)? + 1;
+    let older = &queue[head.len()..end];
+    let mut allocations = vec![(head[0].entry_id.0, head_max)];
+    let mut batches = older.chunk_by(ascending).peekable();
+    while let Some(batch) = batches.next() {
+        let ceiling = allocations.last()?.0;
+        let split = batch.partition_point(|entry| entry.entry_id.0 < ceiling);
+        if split < MATCH || batch[0].entry_id.0 == 0 {
+            return None;
+        }
+        let (prepend, appended) = batch.split_at(split);
+        allocations.push((prepend[0].entry_id.0, prepend.last()?.entry_id.0));
+        if !appended.is_empty() {
+            if batches.peek().is_some() {
+                return None;
+            }
+            // Old Add-to-queue operations appended to the very end. Those
+            // IDs must fall in the gaps between separate playlist allocations.
+            let mut used = allocations.iter().rev().peekable();
+            for entry in appended {
+                while used.next_if(|(_, max)| *max < entry.entry_id.0).is_some() {}
+                if used.peek().is_none_or(|(min, _)| *min <= entry.entry_id.0) {
+                    return None;
+                }
+            }
+        }
+    }
+    // A single inversion could be a deliberately reordered block. Require
+    // multiple disjoint older batches and a matching sequence of distinct songs.
+    if allocations.len() < 3 {
+        return None;
+    }
+    fn sequence(entries: &[QueueEntry]) -> [&str; MATCH] {
+        std::array::from_fn(|i| entries[i].id.as_str())
+    }
+    let signatures: HashSet<_> = head
+        .windows(MATCH)
+        .map(sequence)
+        .filter(|ids| {
+            ids.iter()
+                .enumerate()
+                .all(|(i, id)| !id.is_empty() && !ids[..i].contains(id))
+        })
+        .collect();
+    older
+        .chunk_by(ascending)
+        .any(|batch| {
+            batch
+                .windows(MATCH)
+                .any(|songs| signatures.contains(&sequence(songs)))
+        })
+        .then_some(head.len()..end)
+}
+
 pub struct Store {
     db: Connection,
-    _lock: std::fs::File,
+    _lock: LibraryLock,
+}
+
+struct LibraryLock(std::fs::File);
+
+impl Drop for LibraryLock {
+    fn drop(&mut self) {
+        // A catalog child between fork and exec can briefly share the descriptor.
+        // Release ownership when this store closes, even if that copy is still open.
+        let _ = self.0.unlock();
+    }
 }
 impl Store {
     pub fn open(dir: PathBuf, language: Language) -> Result<Self> {
@@ -405,20 +482,37 @@ impl Store {
             "Медиатека уже открыта другим экземпляром",
             "Another instance is already using the library",
         ))?;
+        let lock = LibraryLock(lock);
         let db = Connection::open(dir.join("library.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS library(id INTEGER PRIMARY KEY, content TEXT NOT NULL)")?;
         Ok(Self { db, _lock: lock })
     }
     pub fn load(&self) -> Result<Library> {
         use rusqlite::OptionalExtension;
-        let row: Option<String> = self
-            .db
+        let tx = self.db.unchecked_transaction()?;
+        let row: Option<String> = tx
             .query_row("SELECT content FROM library WHERE id=1", [], |r| r.get(0))
             .optional()?;
         let mut library: Library = match row {
             Some(v) => serde_json::from_str(&v)?,
             None => Library::default(),
         };
+        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 0 {
+            if let Some(stale) = stacked_playlist_range(&library.queue) {
+                tx.execute_batch(
+                    "CREATE TABLE queue_migration_backup(id INTEGER PRIMARY KEY, content TEXT NOT NULL);
+                     INSERT INTO queue_migration_backup SELECT id, content FROM library WHERE id=1;",
+                )?;
+                library.queue.drain(stale);
+                tx.execute(
+                    "UPDATE library SET content=json_set(content,'$.queue',json(?1)) WHERE id=1",
+                    [serde_json::to_string(&library.queue)?],
+                )?;
+            }
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        tx.commit()?;
         library.migrate_queue_ids();
         Ok(library)
     }
@@ -434,6 +528,127 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_store_reopens_even_if_a_child_still_holds_the_descriptor() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let open = || Store::open(directory.path().to_owned(), Language::English);
+        let store = open()?;
+        let _inherited = store._lock.0.try_clone()?;
+        assert!(open().is_err());
+        drop(store);
+        let _reopened = open()?;
+        Ok(())
+    }
+
+    fn entries(first: u64, songs: &[&str]) -> Vec<QueueEntry> {
+        songs
+            .iter()
+            .enumerate()
+            .map(|(i, id)| QueueEntry {
+                entry_id: QueueEntryId(first + i as u64),
+                track: Item::group("song", id, id),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn legacy_prepend_repair_is_archived_atomic_and_runs_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_owned(), Language::English)?;
+        let head = entries(51, &["a", "b", "c", "d", "e", "a"]);
+        let manual = entries(90, &["a", "f"]);
+        let mut library = Library::default();
+        library.queue.extend(head.clone());
+        library
+            .queue
+            .extend(entries(24, &["m", "n", "o", "p", "q"]));
+        library
+            .queue
+            .extend(entries(2, &["a", "b", "c", "d", "e", "f", "g"]));
+        library.queue.extend(entries(35, &["early manual append"]));
+        library.queue.extend(manual.clone());
+        library.current = Some(Item::group("song", "playing", "Playing"));
+        library.current_entry_id = Some(QueueEntryId(50));
+        library.last_entry_id = 100;
+        let original = serde_json::to_string(&library)?;
+        store.save(&library)?;
+
+        store.db.execute_batch(
+            "CREATE TRIGGER fail_queue_repair BEFORE UPDATE ON library
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+        )?;
+        assert!(store.load().is_err());
+        let schema_version = || {
+            store
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+        };
+        assert_eq!(schema_version()?, 0);
+        let backup_exists: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='queue_migration_backup')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(!backup_exists);
+        store.db.execute_batch("DROP TRIGGER fail_queue_repair")?;
+
+        let repaired = store.load()?;
+        assert_eq!(schema_version()?, 1);
+        assert_eq!(repaired.current_entry_id, library.current_entry_id);
+        assert_eq!(repaired.current, library.current);
+        assert_eq!(repaired.last_entry_id, 100);
+        assert_eq!(repaired.queue, [head, manual].concat());
+        let archived: String = store.db.query_row(
+            "SELECT content FROM queue_migration_backup WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(archived, original);
+        assert_eq!(store.load()?.queue, repaired.queue);
+        // Reordering a modern queue to the same shape must never reapply the repair.
+        store.save(&library)?;
+        assert_eq!(store.load()?.queue, library.queue);
+        Ok(())
+    }
+
+    #[test]
+    fn legitimate_large_and_reordered_queues_survive_legacy_detection() {
+        let songs = ["a", "b", "c", "d", "e", "f"];
+        let mut large = entries(1, &songs.repeat(400));
+        assert_eq!(stacked_playlist_range(&large), None);
+        large.swap(6, 9);
+        large.swap(13, 14);
+        assert_eq!(stacked_playlist_range(&large), None);
+        // A single repeated and reordered block, or several unrelated reversed
+        // batches, do not provide both pieces of evidence for the old bug.
+        assert_eq!(
+            stacked_playlist_range(&[entries(9, &songs), entries(1, &songs)].concat()),
+            None
+        );
+        assert_eq!(
+            stacked_playlist_range(
+                &[
+                    entries(20, &songs),
+                    entries(10, &["g"; 6]),
+                    entries(1, &["a"; 6])
+                ]
+                .concat()
+            ),
+            None
+        );
+        assert_eq!(
+            stacked_playlist_range(
+                &[
+                    entries(20, &["a"; 6]),
+                    entries(10, &["a"; 6]),
+                    entries(1, &["a"; 6])
+                ]
+                .concat()
+            ),
+            None
+        );
+    }
 
     #[test]
     fn migrates_legacy_queue_and_preserves_distinct_ids_across_reloads() -> Result<()> {

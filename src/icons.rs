@@ -1,6 +1,10 @@
-// The original line icons are from Lucide. See assets/icons/LICENSE.
+// The SVG sources and the rasterizer for Kitty live in assets/icons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Search,
+    Back,
+    Plus,
+    Start,
     Settings,
     AudioLines,
     ChevronDown,
@@ -27,6 +31,22 @@ pub enum IconTone {
 impl Icon {
     pub fn png_tinted(self, tone: IconTone) -> &'static str {
         let (normal, focused) = match self {
+            Self::Search => (
+                include_str!("../assets/icons/search.b64"),
+                include_str!("../assets/icons/search-focus.b64"),
+            ),
+            Self::Back => (
+                include_str!("../assets/icons/back.b64"),
+                include_str!("../assets/icons/back-focus.b64"),
+            ),
+            Self::Plus => (
+                include_str!("../assets/icons/plus.b64"),
+                include_str!("../assets/icons/plus-focus.b64"),
+            ),
+            Self::Start => (
+                include_str!("../assets/icons/start.b64"),
+                include_str!("../assets/icons/start-focus.b64"),
+            ),
             Self::Settings => (
                 include_str!("../assets/icons/settings.b64"),
                 include_str!("../assets/icons/settings-focus.b64"),
@@ -98,6 +118,10 @@ impl Icon {
 
     pub fn symbol(self) -> &'static str {
         match self {
+            Self::Search => "⌕",
+            Self::Back => "❮",
+            Self::Plus => "+",
+            Self::Start => "▶",
             Self::Settings => "⚙",
             Self::AudioLines => "∿",
             Self::ChevronDown => "⌄",
@@ -106,7 +130,7 @@ impl Icon {
             Self::SkipForward => "▶│",
             Self::Play => "▶",
             Self::Pause => "Ⅱ",
-            Self::Download => "↓",
+            Self::Download => "⤓",
             Self::Check => "✓",
             Self::Loader => "↻",
             Self::ThumbsUp => "👍\u{fe0e}",

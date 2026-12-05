@@ -40,9 +40,13 @@ SQLite is bundled with the build. The catalog uses the Python interpreter in `.v
 
 ### Violet player
 
-Press `p` to open the player with a large play button, a separate seek bar, and the queue. When space permits, an audio spectrum appears below the cover. The spectrum requires `pw-dump` and a CAVA build with PipeWire support. It reads the audio stream from the mpv process started by the player.
+Press `p` to expand the player with its large cover and queue. In either view, drag the timeline to seek or drag the volume slider to change the level during playback. The audio spectrum fits below the artwork or above the queue. The menus show the same frequency bands as dim background bars. You can toggle **Music-reactive background** in Settings during playback.
 
-Playing a playlist replaces the queue. Starting from a track within a playlist queues the tracks that follow it. **Queue all** appends to the current queue. When the queue runs out, the player requests similar tracks from YouTube Music.
+For the fastest response, install the PipeWire utilities `pw-dump` and `pw-cat`. The player reads audio from its own mpv stream. If direct capture is unavailable, the player tries a PipeWire-enabled build of CAVA.
+
+Playing a playlist replaces the queue. Starting from a track within a playlist queues the tracks that follow it. Choosing a single song from search, history, or downloads starts a new queue with that song. Selecting an upcoming track skips the entries before it. **Queue all** appends to the current queue. When the queue runs out, the player requests similar tracks from YouTube Music.
+
+On the first launch after this update, the player checks the saved queue for repeated playlist batches left by older versions. If it repairs the queue, the original record stays in the `queue_migration_backup` table in the same `library.sqlite` database.
 
 After setting up `.venv`, run `./preview-violet.sh`. It builds the current branch and opens it with its own library, settings, and cache under `${XDG_STATE_HOME:-$HOME/.local/state}/youtui-violet-preview`.
 
@@ -69,6 +73,7 @@ The player verifies the session with YouTube Music before switching accounts. It
 | Arrow keys, Enter | Select and open a track, album, artist, or playlist |
 | Space, `n`, `b` | Pause or resume, skip forward, or go back. After the first three seconds, `b` restarts the current track |
 | Left or Right on the seek bar | Seek ten seconds. Click the bar to jump to a position |
+| Mouse wheel over the volume slider | Adjust volume by one percentage point |
 | `+` or `=`, `-` | Raise or lower volume by five percentage points |
 | `p` | Expand or collapse the player and queue |
 | `e`, `J`, `K`, `x` | Enqueue the selected track, move a queue entry down or up, or remove it |
@@ -84,7 +89,7 @@ The player verifies the session with YouTube Music before switching accounts. It
 | `g` | Switch the expanded cover between HD and 96×96 Pixelation |
 | `s`, `?`, Esc, `q` | Open Settings, open help, go back, or quit |
 
-Buttons and lists also support the mouse. Settings → **Audio output** lists the devices available to mpv. In Kitty, the player uses the graphics protocol for thumbnails and HD covers. Other terminals display covers using colored half blocks. The action and transport icons are based on Lucide. [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) · [Icon license](assets/icons/LICENSE)
+Buttons and lists also support the mouse. Settings → **Audio output** lists the devices available to mpv. In Kitty, the player uses the graphics protocol for thumbnails and HD covers. Other terminals display covers using colored half blocks. The [icon assets](assets/icons) include SVG sources and the script that renders PNGs for Kitty. [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) · [Icon license](assets/icons/LICENSE)
 
 ## Proxy and playback logs
 
