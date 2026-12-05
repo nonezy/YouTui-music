@@ -270,10 +270,67 @@ open_terminal() {
     return 1
 }
 
+github() {
+    curl --disable --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+        --connect-timeout 5 --max-time 30 --max-filesize 1048576 "$@"
+}
+
+offer_upgrade() {
+    tag=${1:-}
+    if [ -z "$tag" ]; then
+        # v0.2.3 opens this terminal without a tag.
+        tag=$(github https://api.github.com/repos/nonezy/YouTui-music/releases/latest |
+            "$release_dir/venv/bin/python" -c '
+import json, re, sys
+tag = json.load(sys.stdin)["tag_name"]
+if re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag) is None:
+    sys.exit(1)
+if tuple(map(int, tag[1:].split("."))) > (0, 2, 3):
+    print(tag)
+') || return 1
+        if [ -z "$tag" ]; then
+            printf '%s\n' 'No newer release / Нет новой версии.'
+            return 0
+        fi
+    fi
+    printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$' || return 1
+
+    printf 'Install YouTui-music %s? / Установить YouTui-music %s? [y/N] ' "$tag" "$tag"
+    IFS= read -r answer || return 0
+    case "$answer" in
+        y|Y|yes|YES|д|Д|да|Да) ;;
+        *) return 0 ;;
+    esac
+
+    script=$(mktemp) || return 1
+    trap 'rm -f -- "$script"' EXIT
+    github --output "$script" \
+        "https://raw.githubusercontent.com/nonezy/YouTui-music/$tag/install.sh" || return 1
+    YOUTUI_REF=$tag sh "$script" || return 1
+    printf '\n%s\n' 'Update installed. Restart youtui. / Обновление установлено. Перезапустите youtui.'
+}
+
 if [ "${1:-}" = --desktop ]; then
     shift
     open_terminal "$launcher_path" --desktop-session "$@"
     exit
+fi
+
+if [ "${1:-}" = --desktop-upgrade ]; then
+    shift
+    open_terminal "$launcher_path" --upgrade-session "$@"
+    exit
+fi
+
+if [ "${1:-}" = --upgrade-session ]; then
+    [ -t 0 ] || exit 1
+    shift
+    if ! offer_upgrade "$@"; then
+        printf '\n%s\n' 'Update failed. / Не удалось установить обновление.' >&2
+    fi
+    printf '\n%s' 'Press Enter to close / Нажмите Enter, чтобы закрыть окно. '
+    IFS= read -r ignored || :
+    exit 0
 fi
 
 PATH="$release_dir/venv/bin:${PATH:-/usr/bin:/bin}"
@@ -362,6 +419,13 @@ update_launcher() {
     mv -fT "$launcher_script_stage" "$installed_launcher"
     mv -fT "$desktop_stage" "$desktop_entry"
     printf '%s\n' 'Launcher and desktop entry updated / Лаунчер и ярлык обновлены.'
+
+    # v0.2.3 only has a launcher refresh action. Offer the first player update
+    # when that binary invokes the installer, leaving the decision to the user.
+    if [ "${YOUTUI_LAUNCHER_REFRESH_ONLY:-0}" != 1 ] &&
+        [ "/proc/${PPID:-0}/exe" -ef "$installed_release/music-ui" ]; then
+        nohup "$installed_launcher" --desktop-upgrade </dev/null >/dev/null 2>&1 &
+    fi
 }
 
 install_player() {

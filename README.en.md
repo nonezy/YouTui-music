@@ -24,7 +24,9 @@ If your shell cannot find the command, run `~/.local/bin/youtui` or add `~/.loca
 
 The player checks GitHub releases at startup. Press `s` and select **Check for updates** to check again. Run the same installer to update the player while keeping your library and settings. For a specific version, use the command in its [release notes](https://github.com/nonezy/YouTui-music/releases).
 
-Select **Update launcher** in Settings to refresh the `youtui` command and desktop entry from `main` for a copy installed through `install.sh`. This works during playback and requires no rebuild or `sudo`.
+For a copy installed through `install.sh`, select **Install update** in Settings and confirm in the terminal that opens. Restart `youtui` when installation finishes.
+
+**Update launcher** refreshes the `youtui` command and desktop entry from `main`. In version 0.2.3, it also opens a terminal that offers to install the new release.
 
 ## Build from source
 
